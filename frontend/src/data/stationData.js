@@ -592,7 +592,7 @@ export const getFloorAdjustedCoords = (fac, lvl, stationCoords) => {
   return [origLon, origLat];
 };
 
-// Step 3: Compass bearing (degrees clockwise from North) so Heads-Up points your route straight UP
+// Compass bearing (degrees clockwise from North) so Heads-Up points your route straight UP
 export const getRouteBearing = ([lon1, lat1], [lon2, lat2]) => {
   const avgLat = ((lat1 + lat2) / 2) * (Math.PI / 180);
   const dx = (lon2 - lon1) * Math.cos(avgLat);
@@ -600,10 +600,59 @@ export const getRouteBearing = ([lon1, lat1], [lon2, lat2]) => {
   return (Math.atan2(dx, dy) * 180) / Math.PI;
 };
 
-// Step 4: Fast walking distance in meters for Sticky Edge-of-Screen Magnet pills
+// Fast walking distance in meters for Sticky Edge-of-Screen Magnet pills
 export const metersBetween = ([lon1, lat1], [lon2, lat2]) => {
   const avgLat = ((lat1 + lat2) / 2) * (Math.PI / 180);
   const dx = (lon2 - lon1) * 111320 * Math.cos(avgLat);
   const dy = (lat2 - lat1) * 110540;
   return Math.round(Math.hypot(dx, dy));
+};
+
+// Calculate routed corridor distance and scale walking speed to loadout (1.25m/s)
+export const LOADOUT_PACE_CONFIG = {
+  all: { speedMps: 1.25, label: 'Standard pace', liftWaitSec: 35, gateSec: 8 },
+  luggage: { speedMps: 0.95, label: 'Big Bag pace', liftWaitSec: 45, gateSec: 12 },
+  stroller: { speedMps: 0.85, label: 'Stroller pace', liftWaitSec: 50, gateSec: 15 },
+  wheelchair: { speedMps: 0.8, label: 'Step-Free pace', liftWaitSec: 55, gateSec: 15 }
+};
+
+export const polylineDistanceMeters = (pts = []) => {
+  if (!pts || pts.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    total += metersBetween(pts[i], pts[i + 1]);
+  }
+  return Math.round(total);
+};
+
+export const formatEtaLabel = (totalSeconds) => {
+  const sec = Math.max(15, Math.round(totalSeconds || 0));
+  if (sec < 55) return '< 1 min';
+  const mins = Math.max(1, Math.round(sec / 60));
+  return `~${mins} min`;
+};
+
+export const estimateRouteMetrics = ({
+  walkMeters = 0,
+  loadoutMode = 'all',
+  floorChange = 0,
+  crossesGate = false,
+  isBusy = false
+}) => {
+  const cfg = LOADOUT_PACE_CONFIG[loadoutMode] || LOADOUT_PACE_CONFIG.all;
+  const effectiveSpeed = isBusy ? cfg.speedMps * 0.82 : cfg.speedMps;
+  const walkSec = walkMeters / effectiveSpeed;
+  const liftSec = floorChange > 0 ? cfg.liftWaitSec + floorChange * 8 : 0;
+  const gateSec = crossesGate ? cfg.gateSec : 0;
+  const totalSec = Math.round(walkSec + liftSec + gateSec);
+
+  return {
+    walkMeters: Math.round(walkMeters),
+    totalSec,
+    etaLabel: formatEtaLabel(totalSec),
+    paceLabel: cfg.label,
+    liftSec,
+    gateSec,
+    crowdSlowdown: isBusy
+  };
 };

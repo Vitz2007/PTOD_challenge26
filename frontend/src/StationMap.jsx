@@ -38,6 +38,8 @@ import {
   getFloorAdjustedCoords,
   getRouteBearing,
   metersBetween,
+  polylineDistanceMeters,
+  estimateRouteMetrics
 } from './data/stationData';
 import {
   PIN_ICON_CONFIG,
@@ -89,6 +91,8 @@ export default function StationMap() {
   const [targetDest, setTargetDest] = useState(null);
   const [activeElevator, setActiveElevator] = useState(null);
   const [multiFloorPlan, setMultiFloorPlan] = useState(null);
+  const [showRouteSteps, setShowRouteSteps] = useState(false);
+  const [arrivalToast, setArrivalToast] = useState(null);
   const [ridingMessage, setRidingMessage] = useState(null);
   const [isRidingCab, setIsRidingCab] = useState(false);
   const [isPeekingPuck, setIsPeekingPuck] = useState(false);
@@ -104,6 +108,7 @@ export default function StationMap() {
   const skipStartResetRef = useRef(false);
   const peekTimerRef = useRef(null);
   const lmPeekTimerRef = useRef(null);
+  const arrivalTimerRef = useRef(null);
 
   const { data } = useOverpassStation(station);
   const { data: stationDetail } = useStationCongestion(station, selectedOperator);
@@ -112,7 +117,11 @@ export default function StationMap() {
 
   // Auto-collapse bottom controls to Peek Mode whenever an active route starts
   useEffect(() => {
-    if (targetDest) setIsHubCollapsed(true);
+    if (targetDest) {
+      setIsHubCollapsed(true);
+    } else {
+      setShowRouteSteps(false);
+    }
   }, [targetDest]);
 
   // Close search overlay by pressing 'Escape' key
@@ -150,6 +159,7 @@ export default function StationMap() {
     setTargetDest(null);
     setActiveElevator(null);
     setMultiFloorPlan(null);
+    setShowRouteSteps(false);
     setDirectoryScope('floor');
     setExpandAlertText(false);
     setShowSearchModal(false);
@@ -185,6 +195,7 @@ export default function StationMap() {
     return () => {
       if (peekTimerRef.current) clearTimeout(peekTimerRef.current);
       if (lmPeekTimerRef.current) clearTimeout(lmPeekTimerRef.current);
+      if (arrivalTimerRef.current) clearTimeout(arrivalTimerRef.current);
     };
   }, []);
 
@@ -249,7 +260,6 @@ export default function StationMap() {
     const stationInfo = STATIONS[station];
     const items = [];
 
-    // 1F Street Exits first
     const groundLayout = buildDetailedFloorLayout(stationInfo.coords, '0', station);
     (groundLayout.exitBadges || []).forEach((ex) => {
       items.push({
@@ -265,7 +275,6 @@ export default function StationMap() {
       });
     });
 
-    // Cross-floor step-free amenities (skip escalators & elevators so destinations stay meaningful)
     if (data?.features) {
       floorsToDisplay.forEach((lvl) => {
         data.features.forEach((f) => {
@@ -339,7 +348,6 @@ export default function StationMap() {
     const cleanName = stripEmojiPrefix(destItem.name);
     const destIconKey = destItem.iconKey || resolveIconKey(destItem);
 
-    // Same floor: standard direct route
     if (originFloor === destFloor) {
       setMultiFloorPlan(null);
       setActiveElevator(null);
@@ -500,6 +508,36 @@ export default function StationMap() {
       (a, b) => metersBetween(refCoords, a.coords) - metersBetween(refCoords, b.coords)
     )[0];
     startMultiFloorRoute(nearest);
+  };
+
+  // Mark arrival: snap blue location puck to destination, clear route, and show confirmation toast
+  const handleMarkArrived = () => {
+    if (!targetDest) return;
+    const arrivedName = stripEmojiPrefix(targetDest.name);
+    const arrivedCoords = targetDest.coords;
+    const arrivedIsPaid = !!targetDest.isPaid;
+
+    setStartSpot({
+      name: arrivedName,
+      coords: arrivedCoords,
+      isPaid: arrivedIsPaid
+    });
+    setTargetDest(null);
+    setMultiFloorPlan(null);
+    setActiveElevator(null);
+    setEscapeActive(false);
+    setShowRouteSteps(false);
+    setIsPeekingPuck(false);
+
+    if (arrivalTimerRef.current) clearTimeout(arrivalTimerRef.current);
+    setArrivalToast(`Arrived at ${arrivedName}`);
+    arrivalTimerRef.current = setTimeout(() => setArrivalToast(null), 3400);
+
+    mapRef.current?.easeTo({
+      center: arrivedCoords,
+      zoom: Math.max(mapRef.current.getZoom(), 17.35),
+      duration: 550
+    });
   };
 
   // 3D Multi-Level Stack + Elevator Collars + Wide Gate Notches + Platform Car Numbers
@@ -1082,6 +1120,141 @@ export default function StationMap() {
     };
   }, [startSpot, targetDest, station, selectedFloor]);
 
+  // Loadout-aware ETA + step-by-step guidance cues
+  const routeGuidance = useMemo(() => {
+    if (!startSpot || !targetDest) return null;
+
+    const isBusyNow = stationDetail?.congestion?.busy_level === 'busy';
+    const activeLegM = activeRoutePoints
+      ? polylineDistanceMeters(activeRoutePoints)
+      : metersBetween(startSpot.coords, targetDest.coords);
+    const crossesGateNow = startSpot.isPaid !== targetDest.isPaid;
+    const gateCueLabel =
+      loadoutMode === 'stroller' || loadoutMode === 'wheelchair'
+        ? 'Pass Wide Stroller / Wheelchair IC Gate'
+        : 'Pass IC Ticket Gate';
+
+    if (multiFloorPlan) {
+      const floorSpan = Math.max(
+        1,
+        Math.abs(parseFloat(multiFloorPlan.destFloor) - parseFloat(multiFloorPlan.originFloor))
+      );
+      const leg1M = multiFloorPlan.currentLeg === 1 ? activeLegM : multiFloorPlan.leg1DistM;
+      const leg2M = multiFloorPlan.currentLeg === 2 ? activeLegM : multiFloorPlan.leg2DistM;
+      const remainingM = multiFloorPlan.currentLeg === 1 ? leg1M + leg2M : leg2M;
+      const remainingFloors = multiFloorPlan.currentLeg === 1 ? floorSpan : 0;
+
+      const metrics = estimateRouteMetrics({
+        walkMeters: remainingM,
+        loadoutMode,
+        floorChange: remainingFloors,
+        crossesGate: crossesGateNow,
+        isBusy: isBusyNow
+      });
+
+      const steps = [
+        {
+          id: 'mf-step-1',
+          iconKey: 'compass',
+          status: multiFloorPlan.currentLeg > 1 ? 'done' : 'active',
+          text:
+            multiFloorPlan.currentLeg === 1 && headingSummary
+              ? `${stripEmojiPrefix(headingSummary)} to ${multiFloorPlan.transferElevator.name} (~${leg1M}m)`
+              : `Walk on ${formatFloor(multiFloorPlan.originFloor)} to ${multiFloorPlan.transferElevator.name} (~${leg1M}m)`
+        }
+      ];
+
+      if (multiFloorPlan.currentLeg === 1 && crossesGateNow) {
+        steps.push({
+          id: 'mf-gate-1',
+          iconKey: 'gate',
+          status: 'active',
+          text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+        });
+      }
+
+      steps.push({
+        id: 'mf-step-lift',
+        iconKey: 'elevator',
+        status: multiFloorPlan.currentLeg > 1 ? 'done' : 'upcoming',
+        text: `Ride ${multiFloorPlan.transferElevator.name} from ${formatFloor(multiFloorPlan.originFloor)} → ${formatFloor(multiFloorPlan.destFloor)}${multiFloorPlan.transferElevator.isDirect ? ' (Direct to 1F Street)' : ''}`
+      });
+
+      if (multiFloorPlan.currentLeg === 2 && crossesGateNow) {
+        steps.push({
+          id: 'mf-gate-2',
+          iconKey: 'gate',
+          status: 'active',
+          text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+        });
+      }
+
+      if (routeBreadcrumbs.length > 0) {
+        steps.push({
+          id: 'mf-signs',
+          iconKey: 'landmark',
+          status: 'active',
+          text: `Follow signs: ${routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → ')}`
+        });
+      }
+
+      steps.push({
+        id: 'mf-step-2',
+        iconKey: 'check',
+        status: multiFloorPlan.currentLeg === 2 ? 'active' : 'upcoming',
+        text: `Arrive at ${multiFloorPlan.destination.name} on ${formatFloor(multiFloorPlan.destFloor)} (~${leg2M}m from lift)`
+      });
+
+      return { metrics, steps, leg1M, leg2M, crossesGateNow };
+    }
+
+    const metrics = estimateRouteMetrics({
+      walkMeters: activeLegM,
+      loadoutMode,
+      floorChange: 0,
+      crossesGate: crossesGateNow,
+      isBusy: isBusyNow
+    });
+
+    const steps = [
+      {
+        id: 'sf-walk',
+        iconKey: 'compass',
+        status: 'active',
+        text: headingSummary
+          ? `${stripEmojiPrefix(headingSummary)} (~${activeLegM}m step-free walk)`
+          : `Walk ~${activeLegM}m toward ${stripEmojiPrefix(targetDest.name)}`
+      }
+    ];
+
+    if (crossesGateNow) {
+      steps.push({
+        id: 'sf-gate',
+        iconKey: 'gate',
+        status: 'active',
+        text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+      });
+    }
+
+    if (routeBreadcrumbs.length > 0) {
+      steps.push({
+        id: 'sf-signs',
+        iconKey: 'landmark',
+        status: 'active',
+        text: `Follow signs: ${routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → ')}`
+      });
+    }
+
+    steps.push({
+      id: 'sf-arrive',
+      iconKey: 'check',
+      status: 'upcoming',
+      text: `Arrive at ${stripEmojiPrefix(targetDest.name)}`
+    });
+
+    return { metrics, steps, leg1M: activeLegM, leg2M: 0, crossesGateNow };
+  }, [startSpot, targetDest, activeRoutePoints, multiFloorPlan, loadoutMode, headingSummary, routeBreadcrumbs, stationDetail]);
+
   // Automatically turns the 3D map so the direction you are walking always points straight ahead
   useEffect(() => {
     const map = mapRef.current;
@@ -1425,7 +1598,6 @@ export default function StationMap() {
         if (fac.properties.sonarType === 'crowded') return;
         e.stopPropagation();
 
-        // Tapping the highlighted transfer lift during Leg 1 boards it directly
         if (isPlannedLift) {
           handleBoardTransferLift(multiFloorPlan);
           return;
@@ -2005,6 +2177,13 @@ export default function StationMap() {
           </div>
         )}
 
+        {arrivalToast && !ridingMessage && (
+          <div className="arrival-toast-pill" onClick={() => setArrivalToast(null)}>
+            <FacilityIcon iconKey="check" size={14} strokeWidth={2.6} />
+            <span>{arrivalToast} • Location updated</span>
+          </div>
+        )}
+
         {(isZenMode || activeLoadoutObj?.hint) && !ridingMessage && (
           <div
             className="zen-mode-pill"
@@ -2028,12 +2207,12 @@ export default function StationMap() {
         )}
 
         {/* MULTI-FLOOR STEP-FREE ROUTE STEPPER CARD */}
-        {multiFloorPlan && !ridingMessage && (
+        {multiFloorPlan && routeGuidance && !ridingMessage && (
           <div className="multifloor-card">
             <div className="multifloor-header">
               <span className="multifloor-title">
                 <FacilityIcon iconKey="layers" size={13} strokeWidth={2.3} style={{ color: '#67e8f9' }} />
-                <span>STEP-FREE MULTI-FLOOR</span>
+                <span>STEP-FREE</span>
                 <span className="multifloor-floor-badge" style={{ background: getFloorColor(multiFloorPlan.originFloor) }}>
                   {formatFloor(multiFloorPlan.originFloor)}
                 </span>
@@ -2042,19 +2221,54 @@ export default function StationMap() {
                   {formatFloor(multiFloorPlan.destFloor)}
                 </span>
               </span>
-              <button
-                className="hud-inline-clear"
-                style={{ border: 'none', color: '#ffffff', cursor: 'pointer' }}
-                onClick={() => {
-                  setMultiFloorPlan(null);
-                  setTargetDest(null);
-                  setActiveElevator(null);
-                  setEscapeActive(false);
-                }}
-              >
-                <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
-                <span>Clear</span>
-              </button>
+              <div className="route-action-group">
+                <button
+                  className={`route-action-btn ${showRouteSteps ? 'active' : ''}`}
+                  onClick={() => setShowRouteSteps((prev) => !prev)}
+                  title="Toggle step-by-step guidance"
+                >
+                  <FacilityIcon iconKey="list" size={11} strokeWidth={2.4} />
+                  <span>Steps</span>
+                </button>
+                {multiFloorPlan.currentLeg === 2 && (
+                  <button
+                    className="route-action-btn arrived"
+                    onClick={handleMarkArrived}
+                    title="Mark arrival and update your location"
+                  >
+                    <FacilityIcon iconKey="check" size={11} strokeWidth={2.6} />
+                    <span>Arrived</span>
+                  </button>
+                )}
+                <button
+                  className="route-action-btn"
+                  onClick={() => {
+                    setMultiFloorPlan(null);
+                    setTargetDest(null);
+                    setActiveElevator(null);
+                    setEscapeActive(false);
+                  }}
+                >
+                  <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
+                  <span>Clear</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Loadout-Aware ETA & Pace Strip */}
+            <div className="route-eta-strip">
+              <span className="eta-primary-pill">
+                <FacilityIcon iconKey={HUD_ICON_MAP[loadoutMode] || 'standard'} size={12} strokeWidth={2.2} />
+                <strong>{routeGuidance.metrics.etaLabel}</strong>
+                <span>• {routeGuidance.metrics.walkMeters}m</span>
+              </span>
+              <span className="eta-meta-pill">{routeGuidance.metrics.paceLabel}</span>
+              {routeGuidance.metrics.liftSec > 0 && (
+                <span className="eta-meta-pill">+lift wait</span>
+              )}
+              {routeGuidance.metrics.crowdSlowdown && (
+                <span className="eta-meta-pill crowd">Busy pace</span>
+              )}
             </div>
 
             <div className="multifloor-steps">
@@ -2068,7 +2282,7 @@ export default function StationMap() {
                 </span>
                 <div className="mf-step-text">
                   <strong>{formatFloor(multiFloorPlan.originFloor)} Walk</strong>
-                  <span>{multiFloorPlan.transferElevator.name} (~{multiFloorPlan.leg1DistM}m)</span>
+                  <span>{multiFloorPlan.transferElevator.name} (~{routeGuidance.leg1M}m)</span>
                 </div>
               </button>
 
@@ -2096,7 +2310,7 @@ export default function StationMap() {
                 <span className="mf-step-badge">2</span>
                 <div className="mf-step-text">
                   <strong>{formatFloor(multiFloorPlan.destFloor)} Arrive</strong>
-                  <span>{multiFloorPlan.destination.name} (~{multiFloorPlan.leg2DistM}m)</span>
+                  <span>{multiFloorPlan.destination.name} (~{routeGuidance.leg2M}m)</span>
                 </div>
               </button>
             </div>
@@ -2108,68 +2322,95 @@ export default function StationMap() {
                   <span>{stripEmojiPrefix(headingSummary)}</span>
                 </span>
               )}
-              {startSpot && targetDest && startSpot.isPaid !== targetDest.isPaid && (
-                <span className="zone-pill-mini paid">CROSSES IC GATE</span>
+              {routeGuidance.crossesGateNow && (
+                <span className="zone-pill-mini paid">WIDE IC GATE</span>
               )}
               {multiFloorPlan.transferElevator.isDirect && (
                 <span className="zone-pill-mini free">DIRECT LIFT</span>
               )}
             </div>
 
-            {routeBreadcrumbs.length > 0 && (
-              <div style={{ fontSize: '0.71rem', fontWeight: 700, color: '#e0f2fe', display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
-                <span>Signs:</span>
-                {routeBreadcrumbs.map((lm, i) => (
-                  <span key={lm.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                    <FacilityIcon iconKey={resolveLandmarkIconKey(lm)} size={11} strokeWidth={2.1} />
-                    <strong style={{ color: '#fef08a' }}>{lm.ja}</strong> ({lm.label})
-                    {i < routeBreadcrumbs.length - 1 && (
-                      <FacilityIcon iconKey="arrowRight" size={10} strokeWidth={2.4} style={{ opacity: 0.85 }} />
-                    )}
-                  </span>
+            {showRouteSteps && (
+              <div className="route-steps-drawer">
+                {routeGuidance.steps.map((step, idx) => (
+                  <div key={step.id} className={`route-step-item ${step.status}`}>
+                    <span className="route-step-num">
+                      {step.status === 'done' ? (
+                        <FacilityIcon iconKey="check" size={10} strokeWidth={2.8} />
+                      ) : (
+                        idx + 1
+                      )}
+                    </span>
+                    <FacilityIcon iconKey={step.iconKey} size={12} strokeWidth={2.2} />
+                    <span>{step.text}</span>
+                  </div>
                 ))}
               </div>
             )}
           </div>
         )}
 
-        {/* SINGLE-FLOOR ROUTE BANNER (hidden when multiFloorPlan stepper is active) */}
-        {startSpot && targetDest && !multiFloorPlan && !ridingMessage && (
-          <div
-            onClick={() => { setTargetDest(null); setActiveElevator(null); setEscapeActive(false); }}
-            style={{
-              background: 'linear-gradient(90deg, #0284c7, #059669)', color: '#ffffff',
-              padding: '8px 15px', borderRadius: '14px', border: '1.5px solid rgba(255,255,255,0.65)',
-              fontWeight: 900, fontSize: '0.82rem', cursor: 'pointer',
-              boxShadow: '0 6px 20px rgba(16,185,129,0.45)',
-              display: 'flex', flexDirection: 'column', gap: '4px', width: '100%'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                <FacilityIcon iconKey="arrowRight" size={14} strokeWidth={2.4} />
+        {/* SINGLE-FLOOR ROUTE CARD (with Loadout ETA, Step-by-Step Guidance & Arrived button) */}
+        {startSpot && targetDest && !multiFloorPlan && routeGuidance && !ridingMessage && (
+          <div className="singlefloor-route-card">
+            <div className="singlefloor-route-top">
+              <span className="singlefloor-route-dest">
+                <FacilityIcon iconKey="arrowRight" size={13} strokeWidth={2.5} />
                 <FacilityIcon facility={targetDest} iconKey={targetDest.iconKey} size={15} />
-                <span>{stripEmojiPrefix(targetDest.name)}</span>
-                {startSpot.isPaid !== targetDest.isPaid && (
-                  <span className="zone-pill-mini paid">CROSSES IC GATE</span>
-                )}
+                <span className="singlefloor-dest-name">{stripEmojiPrefix(targetDest.name)}</span>
               </span>
-              <span className="hud-inline-clear">
-                <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
-                <span>Clear</span>
+              <div className="route-action-group">
+                <button
+                  className={`route-action-btn ${showRouteSteps ? 'active' : ''}`}
+                  onClick={() => setShowRouteSteps((prev) => !prev)}
+                  title="Toggle step-by-step guidance"
+                >
+                  <FacilityIcon iconKey="list" size={11} strokeWidth={2.4} />
+                  <span>Steps</span>
+                </button>
+                <button
+                  className="route-action-btn arrived"
+                  onClick={handleMarkArrived}
+                  title="Mark arrival and update your location"
+                >
+                  <FacilityIcon iconKey="check" size={11} strokeWidth={2.6} />
+                  <span>Arrived</span>
+                </button>
+                <button
+                  className="route-action-btn"
+                  onClick={() => { setTargetDest(null); setActiveElevator(null); setEscapeActive(false); }}
+                >
+                  <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
+                  <span>Clear</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="route-eta-strip">
+              <span className="eta-primary-pill on-gradient">
+                <FacilityIcon iconKey={HUD_ICON_MAP[loadoutMode] || 'standard'} size={12} strokeWidth={2.2} />
+                <strong>{routeGuidance.metrics.etaLabel}</strong>
+                <span>• {routeGuidance.metrics.walkMeters}m</span>
               </span>
+              <span className="eta-meta-pill on-gradient">{routeGuidance.metrics.paceLabel}</span>
+              {routeGuidance.crossesGateNow && (
+                <span className="zone-pill-mini paid">WIDE IC GATE</span>
+              )}
+              {routeGuidance.metrics.crowdSlowdown && (
+                <span className="eta-meta-pill crowd">Busy pace</span>
+              )}
             </div>
 
             {headingSummary && (
-              <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#fef08a', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                <FacilityIcon iconKey="compass" size={13} strokeWidth={2.1} />
+              <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#fef08a', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                <FacilityIcon iconKey="compass" size={12} strokeWidth={2.1} />
                 <span>{stripEmojiPrefix(headingSummary)}</span>
               </div>
             )}
 
-            {routeBreadcrumbs.length > 0 && (
-              <div style={{ fontSize: '0.73rem', fontWeight: 700, opacity: 0.96, display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
-                <span style={{ color: '#e0f2fe' }}>Overhead signs:</span>
+            {!showRouteSteps && routeBreadcrumbs.length > 0 && (
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, opacity: 0.96, display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
+                <span style={{ color: '#e0f2fe' }}>Signs:</span>
                 {routeBreadcrumbs.map((lm, i) => (
                   <span key={lm.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                     <FacilityIcon iconKey={resolveLandmarkIconKey(lm)} size={12} strokeWidth={2.1} />
@@ -2181,6 +2422,18 @@ export default function StationMap() {
                 ))}
               </div>
             )}
+
+            {showRouteSteps && (
+              <div className="route-steps-drawer on-gradient">
+                {routeGuidance.steps.map((step, idx) => (
+                  <div key={step.id} className={`route-step-item ${step.status}`}>
+                    <span className="route-step-num">{idx + 1}</span>
+                    <FacilityIcon iconKey={step.iconKey} size={12} strokeWidth={2.2} />
+                    <span>{step.text}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -2188,7 +2441,7 @@ export default function StationMap() {
           <div style={{
             background: 'rgba(15, 23, 42, 0.96)', border: '2px solid #38bdf8', color: '#ffffff',
             padding: '8px 14px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '6px',
-            boxShadow: '0 8px 24px rgba(0,0,0,0.75)', width: '100%'
+            boxShadow: '0 8px 24px rgba(0,0,0,0.75)', width: '100%', boxSizing: 'border-box'
           }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '0.78rem', fontWeight: 900, color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -2543,7 +2796,7 @@ export default function StationMap() {
         </div>
       )}
 
-      {/* Dark Bilingual 1,300+ Station Search Modal */}
+      {/* Dark mode Bilingual 1,300+ Station Search Modal */}
       {showSearchModal && (
         <div className="station-search-backdrop" onClick={() => setShowSearchModal(false)}>
           <div className="station-search-modal" onClick={(e) => e.stopPropagation()}>
