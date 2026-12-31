@@ -2659,3 +2659,87 @@ button {
     font-size: 0.66rem;
   }
 }
+
+/* Bilingual EN / 日本語 Toggle */
+.you-are-here-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lang-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  border-radius: 999px;
+  padding: 2px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.lang-toggle-pill span {
+  padding: 3px 6px;
+  border-radius: 999px;
+  font-size: 0.65rem;
+  font-weight: 900;
+  line-height: 1;
+  color: #94a3b8;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.lang-toggle-pill span.active {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.lang-toggle-pill:hover {
+  background: rgba(2, 132, 199, 0.35);
+  border-color: #a5f3fc;
+  color: #ffffff;
+}
+
+@media (max-width: 640px) {
+  .you-are-here-right {
+    gap: 4px;
+  }
+
+  .lang-toggle-pill {
+    padding: 4px 7px;
+    font-size: 0.62rem;
+  }
+}
+
+/* Bilingual Stacked JR Exit Signage & Platform Sub-Labels */
+.jis-exit-stack {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+  text-align: left;
+}
+
+.jis-exit-sub {
+  font-size: 9.5px;
+  font-weight: 800;
+  color: #334155;
+  margin-top: 1px;
+}
+
+.room-ja-sub {
+  font-size: 10px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+/* Give the top status bar room for the EN/日本語 toggle so BLUEPRINT doesn't get cut-off */
+.top-hud-stack {
+  width: 80%;
+  max-width: 580px;
+}
+
+.hud-layer-chip {
+  flex-shrink: 0;
+}
