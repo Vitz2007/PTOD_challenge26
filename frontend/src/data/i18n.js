@@ -106,7 +106,14 @@ export const UI_STRINGS = {
     noRankings: (op) => `No passenger survey rankings available for ${op}.`,
     perDayFull: (count) => `${count}/day`,
     busyBadge: { busy: 'BUSY HUB', normal: 'MODERATE', quiet: 'QUIET' },
-    busyShort: { busy: 'BUSY', normal: 'NORMAL', quiet: 'QUIET' }
+    busyShort: { busy: 'BUSY', normal: 'NORMAL', quiet: 'QUIET' },
+    demosBtn: 'Demos',
+    shareBtn: 'Share',
+    linkCopied: 'Shareable link copied to clipboard',
+    demosTitle: '1-Tap Demo Scenarios',
+    demosSubtitle: 'Jump straight into key step-free & live ODPT flows',
+    copyCurrentLink: 'Copy Current View Link',
+    launchScenario: 'Launch'
   },
   ja: {
     youAreHere: '現在地',
@@ -213,7 +220,14 @@ export const UI_STRINGS = {
     noRankings: (op) => `${op} の乗降人員データがありません。`,
     perDayFull: (count) => `${count}人/日`,
     busyBadge: { busy: '混雑駅', normal: 'やや混雑', quiet: '空いている' },
-    busyShort: { busy: '混雑', normal: '普通', quiet: '空' }
+    busyShort: { busy: '混雑', normal: '普通', quiet: '空' },
+    demosBtn: 'デモ',
+    shareBtn: '共有',
+    linkCopied: '共有URLをコピーしました',
+    demosTitle: 'ワンタップ・デモシナリオ',
+    demosSubtitle: '主要なバリアフリー案内・3D機能をすぐに体験',
+    copyCurrentLink: '現在の画面URLをコピー',
+    launchScenario: '開始'
   }
 };
 

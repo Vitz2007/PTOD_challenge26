@@ -31,7 +31,6 @@ import {
   rect,
   splitEmojiLabel,
   distToPolyline,
-  getHeadingSummary,
   boxesOverlap,
   buildTripData,
   buildDetailedFloorLayout,
@@ -52,8 +51,39 @@ import {
   HUD_ICON_MAP,
   stripEmojiPrefix
 } from './data/facilityIcons';
+import {
+  t,
+  UI_STRINGS,
+  getLocalizedLoadoutLabel,
+  getLocalizedLoadoutHint,
+  getLocalizedFilterLabel,
+  getLocalizedPace,
+  getLocalizedKind,
+  getLocalizedEta,
+  getLocalizedFloorName,
+  getLocalizedStartSpotName,
+  getLocalizedHeading,
+  formatLocalizedLineAlert
+} from './data/i18n';
+
+import { DEMO_SCENARIOS } from './data/demoScenarios';
 
 const DARK_VECTOR_BASEMAP = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+const VALID_URL_FLOORS = new Set(['ALL', '2', '1', '0', '-1', '-2', '-3', '-4', '-5']);
+const VALID_URL_LOADOUTS = new Set(['all', 'stroller', 'luggage', 'wheelchair']);
+
+const getInitialUrlParams = () => {
+  if (typeof window === 'undefined') return {};
+  const sp = new URLSearchParams(window.location.search);
+  return {
+    station: (sp.get('station') || '').toLowerCase().trim(),
+    op: (sp.get('op') || '').trim(),
+    floor: (sp.get('floor') || '').trim(),
+    loadout: (sp.get('loadout') || '').toLowerCase().trim(),
+    zen: sp.get('zen') === '1',
+    lang: (sp.get('lang') || '').toLowerCase().trim()
+  };
+};
 const FLOOR_SPACING_M = 14;
 
 const DECK_LIGHTING_EFFECT = new LightingEffect({
@@ -70,17 +100,39 @@ const DECK_MATERIAL = {
 };
 
 export default function StationMap() {
-  const [station, setStation] = useState('tokyo');
-  const [selectedOperator, setSelectedOperator] = useState('JR-East');
+  const [initialParams] = useState(() => getInitialUrlParams());
+  const [lang, setLang] = useState(() => {
+    if (initialParams.lang === 'ja' || initialParams.lang === 'en') return initialParams.lang;
+    try {
+      return localStorage.getItem('ptod_lang') === 'ja' ? 'ja' : 'en';
+    } catch {
+      return 'en';
+    }
+  });
+  const [station, setStation] = useState(() =>
+    initialParams.station && STATIONS[initialParams.station] ? initialParams.station : 'tokyo'
+  );
+  const [selectedOperator, setSelectedOperator] = useState(() => {
+    if (initialParams.op) return initialParams.op;
+    const initKey = initialParams.station && STATIONS[initialParams.station] ? initialParams.station : 'tokyo';
+    return STATIONS[initKey]?.operators?.[0] || 'JR-East';
+  });
   const [isHubCollapsed, setIsHubCollapsed] = useState(true);
   const [expandAlertText, setExpandAlertText] = useState(false);
   const [showSearchModal, setShowSearchModal] = useState(false);
+  const [showDemoModal, setShowDemoModal] = useState(false);
+  const [pendingScenario, setPendingScenario] = useState(null);
+  const [shareToast, setShareToast] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpFilter, setSearchOpFilter] = useState('ALL');
-  const [selectedFloor, setSelectedFloor] = useState('0');
-  const [isZenMode, setIsZenMode] = useState(false);
+  const [selectedFloor, setSelectedFloor] = useState(() =>
+    VALID_URL_FLOORS.has(initialParams.floor) ? initialParams.floor : '0'
+  );
+  const [isZenMode, setIsZenMode] = useState(() => Boolean(initialParams.zen));
   const [isHeadsUp, setIsHeadsUp] = useState(false);
-  const [loadoutMode, setLoadoutMode] = useState('all'); // 'all' | 'stroller' | 'luggage' | 'wheelchair'
+  const [loadoutMode, setLoadoutMode] = useState(() =>
+    VALID_URL_LOADOUTS.has(initialParams.loadout) ? initialParams.loadout : 'all'
+  );
   const [isFlipped, setIsFlipped] = useState(false);
   const [directoryScope, setDirectoryScope] = useState('floor'); // 'floor' | 'all'
   const [showIntelDrawer, setShowIntelDrawer] = useState(false);
@@ -92,7 +144,7 @@ export default function StationMap() {
   const [activeElevator, setActiveElevator] = useState(null);
   const [multiFloorPlan, setMultiFloorPlan] = useState(null);
   const [showRouteSteps, setShowRouteSteps] = useState(false);
-  const [arrivalToast, setArrivalToast] = useState(null);
+  const [arrivalDestName, setArrivalDestName] = useState(null);
   const [ridingMessage, setRidingMessage] = useState(null);
   const [isRidingCab, setIsRidingCab] = useState(false);
   const [isPeekingPuck, setIsPeekingPuck] = useState(false);
@@ -109,13 +161,65 @@ export default function StationMap() {
   const peekTimerRef = useRef(null);
   const lmPeekTimerRef = useRef(null);
   const arrivalTimerRef = useRef(null);
+  const shareTimerRef = useRef(null);
+  const pendingUrlStationRef = useRef(
+    initialParams.station && !STATIONS[initialParams.station]
+      ? { station: initialParams.station, op: initialParams.op }
+      : null
+  );
 
   const { data } = useOverpassStation(station);
   const { data: stationDetail } = useStationCongestion(station, selectedOperator);
   const { data: allOdptStations = [] } = useAllOdptStations();
   const { data: odptOperators = [] } = useOdptOperators();
 
-  // Auto-collapse bottom controls to Peek Mode whenever an active route starts
+  // Resolve shared URLs pointing to any of the 1,300+ dynamic ODPT stations
+  useEffect(() => {
+    const req = pendingUrlStationRef.current;
+    if (!req || allOdptStations.length === 0) return;
+
+    const match = allOdptStations.find((feat) => {
+      const p = feat.properties || {};
+      const nameMatch =
+        (p.name || '').toLowerCase() === req.station ||
+        (p.name_en || '').toLowerCase() === req.station;
+      if (!nameMatch) return false;
+      return req.op ? p.operator === req.op : true;
+    });
+
+    if (match) {
+      const { stationKey, operator: opCode } = registerDynamicStation(match);
+      setStation(stationKey);
+      setSelectedOperator(req.op || opCode);
+    }
+    pendingUrlStationRef.current = null;
+  }, [allOdptStations]);
+
+  // Keep browser URL synced with current view for 1-tap sharing & reload persistence
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sp = new URLSearchParams(window.location.search);
+    const stationSlug = (STATIONS[station]?.apiName || station).toLowerCase();
+    sp.set('station', stationSlug);
+    sp.set('op', selectedOperator);
+    sp.set('floor', selectedFloor);
+    sp.set('loadout', loadoutMode);
+    if (isZenMode) sp.set('zen', '1');
+    else sp.delete('zen');
+    sp.set('lang', lang);
+
+    const nextUrl = `${window.location.pathname}?${sp.toString()}`;
+    window.history.replaceState(null, '', nextUrl);
+  }, [station, selectedOperator, selectedFloor, loadoutMode, isZenMode, lang]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ptod_lang', lang);
+    } catch {
+      // Ignore storage errors in restricted browsing contexts
+    }
+  }, [lang]);
+
   useEffect(() => {
     if (targetDest) {
       setIsHubCollapsed(true);
@@ -124,15 +228,20 @@ export default function StationMap() {
     }
   }, [targetDest]);
 
-  // Close search overlay by pressing 'Escape' key
   useEffect(() => {
-    if (!showSearchModal) return;
+    if (!showSearchModal && !showDemoModal) return;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') setShowSearchModal(false);
+      if (e.key === 'Escape') {
+        setShowSearchModal(false);
+        setShowDemoModal(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showSearchModal]);
+  }, [showSearchModal, showDemoModal]);
+
+  const activeStationDisplayName =
+    lang === 'ja' ? STATIONS[station].nameJa || STATIONS[station].name : STATIONS[station].name;
 
   const filteredStations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -212,6 +321,7 @@ export default function StationMap() {
       .map((r) => ({
         id: r.id,
         name: r.name,
+        nameJa: r.nameJa || '',
         isPaid: r.isPaid,
         coords: [
           (r.corners[0][0] + r.corners[2][0]) / 2,
@@ -255,7 +365,6 @@ export default function StationMap() {
     };
   }, [data, station, selectedFloor, activeFilters]);
 
-  // All-floors searchable directory (1F Street Exits + cross-floor Baby Rooms, Lockers, Oases & Ramps)
   const allFloorsDestinations = useMemo(() => {
     const stationInfo = STATIONS[station];
     const items = [];
@@ -265,6 +374,7 @@ export default function StationMap() {
       items.push({
         id: `exit-0-${ex.id}`,
         name: stripEmojiPrefix(ex.text),
+        nameJa: ex.textJa || '',
         kind: 'Street Exit',
         floor: '0',
         coords: ex.coords,
@@ -301,7 +411,6 @@ export default function StationMap() {
     return items;
   }, [data, station, floorsToDisplay]);
 
-  // Find the optimal step-free transfer elevator connecting originFloor and destFloor
   const findBestTransferElevator = (originFloor, destFloor, originCoords, destCoords) => {
     const elevators = (data?.features || []).filter(
       (f) => f.geometry.type === 'Point' && f.properties.isElevator
@@ -341,7 +450,6 @@ export default function StationMap() {
     return scored[0];
   };
 
-  // Start either a single-floor route or a 2-leg step-free multi-floor elevator route
   const startMultiFloorRoute = (destItem) => {
     const originFloor = selectedFloor === 'ALL' ? '0' : selectedFloor;
     const destFloor = destItem.floor || '0';
@@ -434,14 +542,13 @@ export default function StationMap() {
     setIsHubCollapsed(true);
   };
 
-  // Board the planned transfer elevator and seamlessly transition to Leg 2 on the destination floor
   const handleBoardTransferLift = (planOverride) => {
     const plan = planOverride || multiFloorPlan;
     if (!plan) return;
 
     const fromFloor = formatFloor(plan.originFloor);
     const toFloor = formatFloor(plan.destFloor);
-    setRidingMessage(`Riding Lift: ${fromFloor} → ${toFloor}...`);
+    setRidingMessage(t(lang, 'ridingLift', fromFloor, toFloor));
     setIsRidingCab(true);
 
     if (mapRef.current) {
@@ -475,7 +582,6 @@ export default function StationMap() {
     }, 900);
   };
 
-  // Allow switching back to inspect Leg 1 or jumping forward to Leg 2 from the stepper
   const handleSelectPlanLeg = (legNum) => {
     if (!multiFloorPlan) return;
     if (legNum === 2) {
@@ -510,7 +616,89 @@ export default function StationMap() {
     startMultiFloorRoute(nearest);
   };
 
-  // Mark arrival: snap blue location puck to destination, clear route, and show confirmation toast
+  const handleCopyShareLink = async () => {
+    const url = window.location.href;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const tmp = document.createElement('input');
+        tmp.value = url;
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
+      setShareToast(true);
+      shareTimerRef.current = setTimeout(() => setShareToast(false), 2600);
+    } catch {
+      window.prompt('Copy shareable URL:', url);
+    }
+  };
+
+  const applyDemoScenario = (sc) => {
+    const targetStation = STATIONS[sc.station] ? sc.station : 'tokyo';
+    const [stLat, stLon] = STATIONS[targetStation].coords;
+
+    skipStartResetRef.current = true;
+    setStation(targetStation);
+    setSelectedOperator(sc.operator || STATIONS[targetStation].operators[0]);
+    setSelectedFloor(sc.floor);
+    setLoadoutMode(sc.loadout || 'all');
+    setIsZenMode(Boolean(sc.zen));
+    setActiveFilters([]);
+    setActiveElevator(null);
+    setMultiFloorPlan(null);
+    setTargetDest(null);
+    setShowRouteSteps(false);
+    setEscapeActive(Boolean(sc.escape));
+    setStartSpot({
+      name: `${formatFloor(sc.floor)} Main Gate`,
+      coords: [stLon - 0.0012, stLat + 0.00065],
+      isPaid: Boolean(sc.startPaid)
+    });
+    setShowDemoModal(false);
+    setIsFlipped(false);
+    setIsHubCollapsed(true);
+
+    if (sc.routeAction) {
+      setPendingScenario({ ...sc, station: targetStation });
+    } else {
+      setPendingScenario(null);
+    }
+  };
+
+  // Run the scenario's automated route once the target station's facility data is ready
+  useEffect(() => {
+    if (!pendingScenario || !data?.features?.length) return;
+    if (station !== pendingScenario.station || selectedFloor !== pendingScenario.floor) return;
+
+    const [stLat, stLon] = STATIONS[station].coords;
+    const samplePt = data.features.find((f) => f.geometry?.type === 'Point')?.geometry?.coordinates;
+    if (samplePt && (Math.abs(samplePt[1] - stLat) > 0.03 || Math.abs(samplePt[0] - stLon) > 0.03)) {
+      return;
+    }
+
+    if (pendingScenario.routeAction === 'nearest-exit') {
+      handleQuickStreetExit();
+    } else if (pendingScenario.routeAction === 'oasis-escape') {
+      startMultiFloorRoute({
+        name: lang === 'ja' ? '1F 南口休憩スペース' : '1F South Plaza & Oasis',
+        coords: [stLon, stLat - 0.00075],
+        isPaid: false,
+        floor: '0',
+        iconKey: 'oasis',
+        kind: 'Rest Oasis'
+      });
+    }
+
+    if (pendingScenario.openSteps) {
+      setShowRouteSteps(true);
+    }
+    setPendingScenario(null);
+  }, [pendingScenario, data, station, selectedFloor, allFloorsDestinations, lang]);
+
   const handleMarkArrived = () => {
     if (!targetDest) return;
     const arrivedName = stripEmojiPrefix(targetDest.name);
@@ -530,8 +718,8 @@ export default function StationMap() {
     setIsPeekingPuck(false);
 
     if (arrivalTimerRef.current) clearTimeout(arrivalTimerRef.current);
-    setArrivalToast(`Arrived at ${arrivedName}`);
-    arrivalTimerRef.current = setTimeout(() => setArrivalToast(null), 3400);
+    setArrivalDestName(arrivedName);
+    arrivalTimerRef.current = setTimeout(() => setArrivalDestName(null), 3400);
 
     mapRef.current?.easeTo({
       center: arrivedCoords,
@@ -540,7 +728,6 @@ export default function StationMap() {
     });
   };
 
-  // 3D Multi-Level Stack + Elevator Collars + Wide Gate Notches + Platform Car Numbers
   const {
     deckPolygons,
     deckOsmCorridors,
@@ -871,7 +1058,7 @@ export default function StationMap() {
   const handleRideElevator = (targetLvl, elev) => {
     const fromFloor = formatFloor(selectedFloor);
     const toFloor = formatFloor(targetLvl);
-    setRidingMessage(`Riding Lift: ${fromFloor} → ${toFloor}...`);
+    setRidingMessage(t(lang, 'ridingLift', fromFloor, toFloor));
     setIsRidingCab(true);
 
     if (mapRef.current) {
@@ -931,7 +1118,6 @@ export default function StationMap() {
     return 'quiet';
   };
 
-  // Initialize MapLibre + deck.gl 3D overlay
   useEffect(() => {
     const triggerRedraw = () => {
       const z = mapRef.current ? mapRef.current.getZoom() : 17.25;
@@ -941,7 +1127,7 @@ export default function StationMap() {
         const scale = Math.max(0.74, Math.min(1, 0.74 + ((z - 15.6) / 1.45) * 0.26));
         mapContainerRef.current.style.setProperty('--pin-scale', scale.toFixed(3));
       }
-      setCameraTick((t) => t + 1);
+      setCameraTick((tVal) => tVal + 1);
     };
 
     const handleManualRotate = (e) => {
@@ -1005,7 +1191,6 @@ export default function StationMap() {
     });
   }, [station, selectedFloor]);
 
-  // Tap/click anywhere on the map to set the blue dot
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1051,7 +1236,6 @@ export default function StationMap() {
     };
   }, [selectedFloor]);
 
-  // Finds the fastest direct route, shows landmarks along the way, and displays nearby floor points of interest
   const { activeRoutePoints, icGateCrossCoord, routeBreadcrumbs, floorLandmarksGeo, headingSummary } = useMemo(() => {
     const [stLat, stLon] = STATIONS[station].coords;
     const floorKey = selectedFloor === 'ALL' ? '0' : selectedFloor;
@@ -1116,11 +1300,10 @@ export default function StationMap() {
       icGateCrossCoord: gateCoord,
       routeBreadcrumbs: truePathLandmarks,
       floorLandmarksGeo: allFloorLandmarks,
-      headingSummary: getHeadingSummary(startSpot.coords, targetDest.coords, station)
+      headingSummary: getLocalizedHeading(startSpot.coords, targetDest.coords, station, lang)
     };
-  }, [startSpot, targetDest, station, selectedFloor]);
+  }, [startSpot, targetDest, station, selectedFloor, lang]);
 
-  // Loadout-aware ETA + step-by-step guidance cues
   const routeGuidance = useMemo(() => {
     if (!startSpot || !targetDest) return null;
 
@@ -1131,8 +1314,9 @@ export default function StationMap() {
     const crossesGateNow = startSpot.isPaid !== targetDest.isPaid;
     const gateCueLabel =
       loadoutMode === 'stroller' || loadoutMode === 'wheelchair'
-        ? 'Pass Wide Stroller / Wheelchair IC Gate'
-        : 'Pass IC Ticket Gate';
+        ? t(lang, 'passWideGate')
+        : t(lang, 'passIcGate');
+    const gateDirLabel = startSpot.isPaid ? t(lang, 'exitPaid') : t(lang, 'enterPaid');
 
     if (multiFloorPlan) {
       const floorSpan = Math.max(
@@ -1144,13 +1328,18 @@ export default function StationMap() {
       const remainingM = multiFloorPlan.currentLeg === 1 ? leg1M + leg2M : leg2M;
       const remainingFloors = multiFloorPlan.currentLeg === 1 ? floorSpan : 0;
 
-      const metrics = estimateRouteMetrics({
+      const rawMetrics = estimateRouteMetrics({
         walkMeters: remainingM,
         loadoutMode,
         floorChange: remainingFloors,
         crossesGate: crossesGateNow,
         isBusy: isBusyNow
       });
+      const metrics = {
+        ...rawMetrics,
+        etaLabel: getLocalizedEta(rawMetrics.totalSec, rawMetrics.etaLabel, lang),
+        paceLabel: getLocalizedPace(loadoutMode, rawMetrics.paceLabel, lang)
+      };
 
       const steps = [
         {
@@ -1159,8 +1348,8 @@ export default function StationMap() {
           status: multiFloorPlan.currentLeg > 1 ? 'done' : 'active',
           text:
             multiFloorPlan.currentLeg === 1 && headingSummary
-              ? `${stripEmojiPrefix(headingSummary)} to ${multiFloorPlan.transferElevator.name} (~${leg1M}m)`
-              : `Walk on ${formatFloor(multiFloorPlan.originFloor)} to ${multiFloorPlan.transferElevator.name} (~${leg1M}m)`
+              ? `${headingSummary}${t(lang, 'toSuffix', multiFloorPlan.transferElevator.name, leg1M)}`
+              : t(lang, 'walkToLift', formatFloor(multiFloorPlan.originFloor), multiFloorPlan.transferElevator.name, leg1M)
         }
       ];
 
@@ -1169,7 +1358,7 @@ export default function StationMap() {
           id: 'mf-gate-1',
           iconKey: 'gate',
           status: 'active',
-          text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+          text: `${gateCueLabel} (${gateDirLabel})`
         });
       }
 
@@ -1177,7 +1366,14 @@ export default function StationMap() {
         id: 'mf-step-lift',
         iconKey: 'elevator',
         status: multiFloorPlan.currentLeg > 1 ? 'done' : 'upcoming',
-        text: `Ride ${multiFloorPlan.transferElevator.name} from ${formatFloor(multiFloorPlan.originFloor)} → ${formatFloor(multiFloorPlan.destFloor)}${multiFloorPlan.transferElevator.isDirect ? ' (Direct to 1F Street)' : ''}`
+        text: t(
+          lang,
+          'rideLiftStep',
+          multiFloorPlan.transferElevator.name,
+          formatFloor(multiFloorPlan.originFloor),
+          formatFloor(multiFloorPlan.destFloor),
+          multiFloorPlan.transferElevator.isDirect
+        )
       });
 
       if (multiFloorPlan.currentLeg === 2 && crossesGateNow) {
@@ -1185,7 +1381,7 @@ export default function StationMap() {
           id: 'mf-gate-2',
           iconKey: 'gate',
           status: 'active',
-          text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+          text: `${gateCueLabel} (${gateDirLabel})`
         });
       }
 
@@ -1194,7 +1390,7 @@ export default function StationMap() {
           id: 'mf-signs',
           iconKey: 'landmark',
           status: 'active',
-          text: `Follow signs: ${routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → ')}`
+          text: t(lang, 'followSigns', routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → '))
         });
       }
 
@@ -1202,19 +1398,24 @@ export default function StationMap() {
         id: 'mf-step-2',
         iconKey: 'check',
         status: multiFloorPlan.currentLeg === 2 ? 'active' : 'upcoming',
-        text: `Arrive at ${multiFloorPlan.destination.name} on ${formatFloor(multiFloorPlan.destFloor)} (~${leg2M}m from lift)`
+        text: t(lang, 'arriveMultiStep', multiFloorPlan.destination.name, formatFloor(multiFloorPlan.destFloor), leg2M)
       });
 
       return { metrics, steps, leg1M, leg2M, crossesGateNow };
     }
 
-    const metrics = estimateRouteMetrics({
+    const rawMetrics = estimateRouteMetrics({
       walkMeters: activeLegM,
       loadoutMode,
       floorChange: 0,
       crossesGate: crossesGateNow,
       isBusy: isBusyNow
     });
+    const metrics = {
+      ...rawMetrics,
+      etaLabel: getLocalizedEta(rawMetrics.totalSec, rawMetrics.etaLabel, lang),
+      paceLabel: getLocalizedPace(loadoutMode, rawMetrics.paceLabel, lang)
+    };
 
     const steps = [
       {
@@ -1222,8 +1423,8 @@ export default function StationMap() {
         iconKey: 'compass',
         status: 'active',
         text: headingSummary
-          ? `${stripEmojiPrefix(headingSummary)} (~${activeLegM}m step-free walk)`
-          : `Walk ~${activeLegM}m toward ${stripEmojiPrefix(targetDest.name)}`
+          ? `${headingSummary}${t(lang, 'stepFreeWalkSuffix', activeLegM)}`
+          : t(lang, 'walkSimpleStep', activeLegM, stripEmojiPrefix(targetDest.name))
       }
     ];
 
@@ -1232,7 +1433,7 @@ export default function StationMap() {
         id: 'sf-gate',
         iconKey: 'gate',
         status: 'active',
-        text: `${gateCueLabel} (${startSpot.isPaid ? 'Exit Paid Zone' : 'Enter Paid Zone'})`
+        text: `${gateCueLabel} (${gateDirLabel})`
       });
     }
 
@@ -1241,7 +1442,7 @@ export default function StationMap() {
         id: 'sf-signs',
         iconKey: 'landmark',
         status: 'active',
-        text: `Follow signs: ${routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → ')}`
+        text: t(lang, 'followSigns', routeBreadcrumbs.map((lm) => `${lm.ja} (${lm.label})`).join(' → '))
       });
     }
 
@@ -1249,13 +1450,12 @@ export default function StationMap() {
       id: 'sf-arrive',
       iconKey: 'check',
       status: 'upcoming',
-      text: `Arrive at ${stripEmojiPrefix(targetDest.name)}`
+      text: t(lang, 'arriveSimpleStep', stripEmojiPrefix(targetDest.name))
     });
 
     return { metrics, steps, leg1M: activeLegM, leg2M: 0, crossesGateNow };
-  }, [startSpot, targetDest, activeRoutePoints, multiFloorPlan, loadoutMode, headingSummary, routeBreadcrumbs, stationDetail]);
+  }, [startSpot, targetDest, activeRoutePoints, multiFloorPlan, loadoutMode, headingSummary, routeBreadcrumbs, stationDetail, lang]);
 
-  // Automatically turns the 3D map so the direction you are walking always points straight ahead
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !isHeadsUp || !activeRoutePoints || activeRoutePoints.length < 2) return;
@@ -1279,7 +1479,6 @@ export default function StationMap() {
 
   const activeTransferLiftId = multiFloorPlan?.transferElevator?.id || null;
 
-  // Build base 3D WebGL layers
   useEffect(() => {
     const overlay = deckOverlayRef.current;
     if (!overlay) return;
@@ -1470,7 +1669,6 @@ export default function StationMap() {
     loadoutMode
   ]);
 
-  // Animated glowing trail showing movement along the 3D path
   useEffect(() => {
     const overlay = deckOverlayRef.current;
     if (!overlay || !activeRoutePoints) return;
@@ -1512,7 +1710,6 @@ export default function StationMap() {
     };
   }, [activeRoutePoints, deckPolygons, deckOsmCorridors, activeTransferLiftId, isZenMode, selectedFloor, loadoutMode]);
 
-  // Render MapLibre Markers (JIS Exit Badges, Smart Clustered Facility Pins, Wide IC Gate, Blue Puck)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1523,21 +1720,39 @@ export default function StationMap() {
     if (showLabels && zoomTier !== 'far') {
       exitBadges.forEach((ex) => {
         const cleanExitName = stripEmojiPrefix(ex.text);
-        if (startSpot?.name === ex.text || startSpot?.name === cleanExitName) return;
-        const isExitTarget = targetDest?.name === cleanExitName;
+        const cleanExitJa = ex.textJa || '';
+        if (
+          startSpot?.name === ex.text ||
+          startSpot?.name === cleanExitName ||
+          (cleanExitJa && startSpot?.name === cleanExitJa)
+        ) return;
+
+        const isExitTarget =
+          targetDest?.name === cleanExitName ||
+          (cleanExitJa && targetDest?.name === cleanExitJa);
+        const primaryLabel = lang === 'ja' && cleanExitJa ? cleanExitJa : cleanExitName;
+        const secondaryLabel = lang === 'ja' ? cleanExitName : cleanExitJa;
+
         const el = document.createElement('div');
         el.className = 'jis-exit-marker';
         el.style.zIndex = isExitTarget ? '520' : '20';
         el.innerHTML = `
           <div class="jis-exit-badge ${zoomTier === 'mid' ? 'compact' : ''} ${isExitTarget ? 'is-target' : ''}">
             <span class="jis-exit-icon">${getFacilitySvgMarkup('exit', zoomTier === 'mid' ? 12 : 14, 2.3)}</span>
-            <span class="jis-exit-name">${cleanExitName}</span>
-            ${zoomTier === 'close' ? `<span class="zone-pill-mini ${ex.isPaid ? 'paid' : 'free'}">${ex.isPaid ? 'IC' : 'FREE'}</span>` : ''}
+            <span class="jis-exit-stack">
+              <span class="jis-exit-name">${primaryLabel}</span>
+              ${zoomTier === 'close' && secondaryLabel ? `<span class="jis-exit-sub">${secondaryLabel}</span>` : ''}
+            </span>
+            ${zoomTier === 'close' ? `<span class="zone-pill-mini ${ex.isPaid ? 'paid' : 'free'}">${ex.isPaid ? t(lang, 'paidShort') : t(lang, 'freeShort')}</span>` : ''}
           </div>
         `;
         el.onclick = (e) => {
           e.stopPropagation();
-          setStartSpot({ name: cleanExitName, coords: ex.coords, isPaid: ex.isPaid });
+          setStartSpot({
+            name: lang === 'ja' && cleanExitJa ? cleanExitJa : cleanExitName,
+            coords: ex.coords,
+            isPaid: ex.isPaid
+          });
           setIsPeekingPuck(false);
         };
         const m = new maplibregl.Marker({ element: el }).setLngLat(ex.coords).addTo(map);
@@ -1573,7 +1788,7 @@ export default function StationMap() {
       const streetAccess = isElevator ? getElevatorStreetAccess(fac.properties.levels) : null;
       const showMicroDot = isElevator && (zoomTier === 'close' || isTarget);
       const microDotHtml = showMicroDot
-        ? `<span class="pin-zone-microdot ${fac.properties.isPaidZone ? 'paid' : 'free'}" title="${fac.properties.isPaidZone ? 'Inside IC Ticket Gate (Paid Zone)' : 'Outside Gate (Free Zone)'}">${fac.properties.isPaidZone ? 'IC' : 'FREE'}</span>`
+        ? `<span class="pin-zone-microdot ${fac.properties.isPaidZone ? 'paid' : 'free'}" title="${fac.properties.isPaidZone ? t(lang, 'icPaidFull') : t(lang, 'freeFull')}">${fac.properties.isPaidZone ? t(lang, 'paidShort') : t(lang, 'freeShort')}</span>`
         : '';
 
       const el = document.createElement('div');
@@ -1581,10 +1796,10 @@ export default function StationMap() {
       el.style.opacity = isDimmed ? '0.22' : '1';
       el.style.pointerEvents = isStrictBlocked ? 'none' : 'auto';
       el.title = isPlannedLift
-        ? `${fac.properties.name} — Tap to board lift to ${formatFloor(multiFloorPlan.destFloor)}`
+        ? t(lang, 'boardLiftTooltip', fac.properties.name, formatFloor(multiFloorPlan.destFloor))
         : streetAccess
-        ? `${fac.properties.name} • ${stripEmojiPrefix(streetAccess.label)} (${fac.properties.isPaidZone ? 'Paid Zone' : 'Free Zone'})`
-        : `${fac.properties.name}${isEscalator ? ' (Caution: Fold Stroller)' : ''}`;
+        ? `${fac.properties.name} • ${stripEmojiPrefix(streetAccess.label)} (${fac.properties.isPaidZone ? t(lang, 'icPaidFull') : t(lang, 'freeFull')})`
+        : `${fac.properties.name}${isEscalator ? ` (${t(lang, 'cautionStroller')})` : ''}`;
 
       const iconSvg = getFacilitySvgMarkup(
         resolveIconKey(fac.properties),
@@ -1668,12 +1883,12 @@ export default function StationMap() {
           const el = document.createElement('div');
           el.className = 'facility-cluster-marker';
           el.style.zIndex = '180';
-          el.title = `${group.length} station facilities — Tap to zoom in`;
+          el.title = t(lang, 'clusterTooltip', group.length);
           el.innerHTML = `
             <div class="facility-cluster-pin">
               <span class="cluster-icon">${getFacilitySvgMarkup('elevator', 15, 2.2)}</span>
               <span class="cluster-count">${group.length}</span>
-              <span class="cluster-hint">Zoom</span>
+              <span class="cluster-hint">${t(lang, 'zoomHint')}</span>
             </div>
           `;
           el.onclick = (e) => {
@@ -1690,7 +1905,7 @@ export default function StationMap() {
       const gateWrapper = document.createElement('div');
       gateWrapper.style.zIndex = '8000';
       gateWrapper.style.pointerEvents = 'none';
-      gateWrapper.innerHTML = `<div class="wide-ic-gate-badge"><span class="inline-svg-icon" style="width:13px;height:13px;">${getFacilitySvgMarkup('gate', 13, 2.1)}</span><span>Wide Stroller IC Gate</span></div>`;
+      gateWrapper.innerHTML = `<div class="wide-ic-gate-badge"><span class="inline-svg-icon" style="width:13px;height:13px;">${getFacilitySvgMarkup('gate', 13, 2.1)}</span><span>${t(lang, 'wideStrollerGate')}</span></div>`;
       const m = new maplibregl.Marker({ element: gateWrapper, draggable: false })
         .setLngLat(icGateCrossCoord)
         .addTo(map);
@@ -1701,14 +1916,14 @@ export default function StationMap() {
       const puckEl = document.createElement('div');
       puckEl.className = 'apple-puck-wrapper';
       puckEl.style.zIndex = '9999';
-      puckEl.title = 'Tap to peek your current location';
+      puckEl.title = t(lang, 'youAreHere');
 
       const zoneBadge = startSpot.isPaid
-        ? `<span class="zone-pill-mini paid">IC PAID</span>`
-        : `<span class="zone-pill-mini free">FREE</span>`;
+        ? `<span class="zone-pill-mini paid">${t(lang, 'paidZone')}</span>`
+        : `<span class="zone-pill-mini free">${t(lang, 'freeShort')}</span>`;
 
       puckEl.innerHTML = `
-        ${isPeekingPuck ? `<div class="ghost-peek-bubble"><span>${stripEmojiPrefix(startSpot.name)}</span>${zoneBadge}</div>` : ''}
+        ${isPeekingPuck ? `<div class="ghost-peek-bubble"><span>${getLocalizedStartSpotName(stripEmojiPrefix(startSpot.name), lang)}</span>${zoneBadge}</div>` : ''}
         <div class="apple-puck-halo"></div>
         <div class="apple-puck-dot"></div>
       `;
@@ -1726,14 +1941,13 @@ export default function StationMap() {
       const m = new maplibregl.Marker({ element: puckEl, draggable: false }).setLngLat(startSpot.coords).addTo(map);
       markersRef.current.push(m);
     }
-  }, [exitBadges, pointFacilities, selectedFloor, showLabels, startSpot, targetDest, multiFloorPlan, icGateCrossCoord, isPeekingPuck, isZenMode, loadoutMode, zoomTier]);
+  }, [exitBadges, pointFacilities, selectedFloor, showLabels, startSpot, targetDest, multiFloorPlan, icGateCrossCoord, isPeekingPuck, isZenMode, loadoutMode, zoomTier, lang]);
 
   const projectPt = (lon, lat) => {
     if (!mapRef.current) return { x: -1000, y: -1000 };
     return mapRef.current.project([lon, lat]);
   };
 
-  // Unified 2D Screen-Space Engine: Dynamic Side Arrows + Dodged Room Labels + Bilingual Landmarks + Sticky Edge Magnets
   const { placedSideSigns, placedRoomLabels, placedLandmarks, edgeMagnets } = useMemo(() => {
     if (!mapRef.current) {
       return { placedSideSigns: [], placedRoomLabels: [], placedLandmarks: [], edgeMagnets: [] };
@@ -1921,7 +2135,6 @@ export default function StationMap() {
       });
     }
 
-    // Arrows pinned to the edges of the screen pointing toward exits and destinations currently out of view
     const magnets = [];
     const magnetBoxes = [];
     const isNarrow = w < 600;
@@ -1948,7 +2161,7 @@ export default function StationMap() {
       exitBadges.forEach((ex) => {
         candidateTargets.push({
           id: `magnet-${ex.id}`,
-          label: stripEmojiPrefix(ex.text),
+          label: lang === 'ja' && ex.textJa ? ex.textJa : stripEmojiPrefix(ex.text),
           iconKey: 'exit',
           coords: ex.coords,
           isDest: false
@@ -2043,13 +2256,27 @@ export default function StationMap() {
       const msg = s.text || s.status || '';
       return msg && !msg.includes('平常') && !/normal/i.test(msg);
     }) || stationDetail?.service_status?.[0];
-  const translatedLineAlert = stripEmojiPrefix(
+  const enAlertFallback = stripEmojiPrefix(
     translateOdptStatus(firstStatus?.text || firstStatus?.status, firstStatus?.railway)
   );
-  const hasLiveDelay = Boolean(stationDetail?.congestion?.live_delay_minutes);
+  const lineAlertText = formatLocalizedLineAlert(firstStatus, enAlertFallback, lang);
+  const liveDelayMinutes = stationDetail?.congestion?.live_delay_minutes || 0;
+  const hasLiveDelay = liveDelayMinutes >= 1;
+  const busyLevelRaw = stationDetail?.congestion?.busy_level || 'normal';
+  const busyShortLabel = (UI_STRINGS[lang]?.busyShort || UI_STRINGS.en.busyShort)[busyLevelRaw] || busyLevelRaw.toUpperCase();
 
   const activeLoadoutObj = LOADOUT_MODES.find((m) => m.id === loadoutMode);
+  const activeLoadoutHint = activeLoadoutObj ? getLocalizedLoadoutHint(activeLoadoutObj, lang) : null;
   const activeElevStreetAccess = activeElevator ? getElevatorStreetAccess(activeElevator.levels) : null;
+  const activeElevAccessLabel = activeElevStreetAccess
+    ? activeElevStreetAccess.isDirect
+      ? t(lang, 'directToStreet')
+      : (() => {
+          const nums = (activeElevator?.levels || []).map((l) => parseFloat(l)).filter((n) => !Number.isNaN(n));
+          const highest = nums.length > 0 ? Math.max(...nums) : -1;
+          return t(lang, 'transferRequired', formatFloor(String(highest)));
+        })()
+    : '';
   const isOffGroundFloor = selectedFloor !== '0' && selectedFloor !== 'ALL';
   const planGoingUp = multiFloorPlan
     ? parseFloat(multiFloorPlan.destFloor) > parseFloat(multiFloorPlan.originFloor)
@@ -2060,7 +2287,7 @@ export default function StationMap() {
       {/* LIVE rotating compass + Heads-up Auto-rotate toggle */}
       <div
         className="compass-widget"
-        title="Tap to align North Up"
+        title={lang === 'ja' ? 'タップして北を上に戻す' : 'Tap to align North Up'}
         onClick={() => {
           setIsHeadsUp(false);
           mapRef.current?.easeTo({ bearing: 0, duration: 500 });
@@ -2080,7 +2307,7 @@ export default function StationMap() {
 
       <button
         className={`heads-up-pill ${isHeadsUp ? 'active' : ''}`}
-        title="Auto-rotate map so your walking route always points straight up"
+        title={lang === 'ja' ? '進行方向が常に上になるよう自動回転' : 'Auto-rotate map so your walking route always points straight up'}
         onClick={() => {
           const nextState = !isHeadsUp;
           setIsHeadsUp(nextState);
@@ -2103,18 +2330,18 @@ export default function StationMap() {
         }}
       >
         <FacilityIcon iconKey="compass" size={13} strokeWidth={2.1} />
-        <span>{isHeadsUp ? 'Heads-Up ON' : 'Heads-Up'}</span>
+        <span>{isHeadsUp ? t(lang, 'headsUpOn') : t(lang, 'headsUp')}</span>
       </button>
 
       {/* Compact vertical floor selector along the right edge of the screen */}
-      <div className="depth-ladder" aria-label="Station floor depth ladder">
+      <div className="depth-ladder" aria-label={lang === 'ja' ? '階層セレクター' : 'Station floor depth ladder'}>
         <button
           className={`depth-rung all-rung ${selectedFloor === 'ALL' ? 'active' : ''}`}
           style={{ '--rung-color': '#38bdf8' }}
-          title="View all floors stacked in 3D"
+          title={lang === 'ja' ? '全階層を3Dで表示' : 'View all floors stacked in 3D'}
           onClick={() => setSelectedFloor('ALL')}
         >
-          <span>ALL</span>
+          <span>{lang === 'ja' ? '全階' : 'ALL'}</span>
           <span className="depth-rung-meters">3D</span>
         </button>
         {floorsToDisplay.map((lvl) => {
@@ -2128,7 +2355,7 @@ export default function StationMap() {
               key={`ladder-${lvl}`}
               className={`depth-rung ${isCurrent ? 'active' : ''} ${liftServes ? 'lift-reachable' : ''}`}
               style={{ '--rung-color': getFloorColor(lvl) }}
-              title={liftServes ? `Route / elevator connects ${formatFloor(lvl)}` : `Switch to ${formatFloor(lvl)}`}
+              title={formatFloor(lvl)}
               onClick={() => setSelectedFloor(lvl)}
             >
               <span className="depth-rung-top">
@@ -2141,7 +2368,7 @@ export default function StationMap() {
         })}
       </div>
 
-      {/* Top status bar showing your current location, compass direction, and route info */}
+      {/* Top status bar showing your current location, language toggle, compass direction, and route info */}
       <div className="top-hud-stack">
         {startSpot && !ridingMessage && (
           <div
@@ -2151,7 +2378,7 @@ export default function StationMap() {
               borderColor: getFloorColor(selectedFloor === 'ALL' ? '0' : selectedFloor)
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0, flex: 1 }}>
               <span style={{
                 width: '11px', height: '11px', borderRadius: '50%',
                 background: '#3b82f6', border: '2px solid #ffffff', flexShrink: 0,
@@ -2159,32 +2386,55 @@ export default function StationMap() {
               }} />
               <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
                 <span className="you-are-here-meta">
-                  <span>YOU ARE HERE • {STATIONS[station].name.toUpperCase()} {formatFloor(selectedFloor)} ({getFloorDepthLabel(selectedFloor === 'ALL' ? '0' : selectedFloor)})</span>
+                  <span>
+                    {t(lang, 'youAreHere')} • {activeStationDisplayName.toUpperCase()} {getLocalizedFloorName(selectedFloor, lang)} ({getFloorDepthLabel(selectedFloor === 'ALL' ? '0' : selectedFloor)})
+                  </span>
                   <span className="hud-layer-chip">
                     <FacilityIcon iconKey="layers" size={10} strokeWidth={2.2} />
-                    {activeFloorUsesOsm ? 'OSM 3D' : 'BLUEPRINT'}
+                    {activeFloorUsesOsm ? t(lang, 'osmLayer') : t(lang, 'blueprintLayer')}
                   </span>
                 </span>
                 <span className="you-are-here-title">
-                  {stripEmojiPrefix(startSpot.name)}
+                  {getLocalizedStartSpotName(stripEmojiPrefix(startSpot.name), lang)}
                 </span>
               </div>
             </div>
 
-            <span className={`top-hud-zone-pill ${startSpot.isPaid ? 'paid' : 'free'}`}>
-              {startSpot.isPaid ? 'IC PAID' : 'FREE ZONE'}
-            </span>
+            <div className="you-are-here-right">
+              <span className={`top-hud-zone-pill ${startSpot.isPaid ? 'paid' : 'free'}`}>
+                {startSpot.isPaid ? t(lang, 'paidZone') : t(lang, 'freeZone')}
+              </span>
+              <button
+                type="button"
+                className="lang-toggle-pill"
+                aria-label={lang === 'en' ? 'Switch language to Japanese' : '言語を英語に切り替える'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLang((prev) => (prev === 'en' ? 'ja' : 'en'));
+                }}
+              >
+                <span className={lang === 'en' ? 'active' : ''}>EN</span>
+                <span className={lang === 'ja' ? 'active' : ''}>日本語</span>
+              </button>
+            </div>
           </div>
         )}
 
-        {arrivalToast && !ridingMessage && (
-          <div className="arrival-toast-pill" onClick={() => setArrivalToast(null)}>
+        {arrivalDestName && !ridingMessage && (
+          <div className="arrival-toast-pill" onClick={() => setArrivalDestName(null)}>
             <FacilityIcon iconKey="check" size={14} strokeWidth={2.6} />
-            <span>{arrivalToast} • Location updated</span>
+            <span>{t(lang, 'arrivedToast', arrivalDestName)}</span>
           </div>
         )}
 
-        {(isZenMode || activeLoadoutObj?.hint) && !ridingMessage && (
+        {shareToast && !ridingMessage && (
+          <div className="arrival-toast-pill share-toast" onClick={() => setShareToast(false)}>
+            <FacilityIcon iconKey="check" size={14} strokeWidth={2.6} />
+            <span>{t(lang, 'linkCopied')}</span>
+          </div>
+        )}
+
+        {(isZenMode || activeLoadoutHint) && !ridingMessage && (
           <div
             className="zen-mode-pill"
             onClick={() => {
@@ -2195,12 +2445,12 @@ export default function StationMap() {
             {isZenMode ? (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <FacilityIcon iconKey="zen" size={14} />
-                Zen Calm View • Step-Free &amp; Quiet Oases Highlighted (Tap to exit)
+                {t(lang, 'zenBanner')}
               </span>
             ) : (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <FacilityIcon iconKey={HUD_ICON_MAP[activeLoadoutObj.id] || 'standard'} size={14} />
-                {stripEmojiPrefix(activeLoadoutObj.label)} • {activeLoadoutObj.hint}
+                {stripEmojiPrefix(getLocalizedLoadoutLabel(activeLoadoutObj, lang))} • {activeLoadoutHint}
               </span>
             )}
           </div>
@@ -2212,7 +2462,7 @@ export default function StationMap() {
             <div className="multifloor-header">
               <span className="multifloor-title">
                 <FacilityIcon iconKey="layers" size={13} strokeWidth={2.3} style={{ color: '#67e8f9' }} />
-                <span>STEP-FREE</span>
+                <span>{t(lang, 'stepFree')}</span>
                 <span className="multifloor-floor-badge" style={{ background: getFloorColor(multiFloorPlan.originFloor) }}>
                   {formatFloor(multiFloorPlan.originFloor)}
                 </span>
@@ -2225,19 +2475,17 @@ export default function StationMap() {
                 <button
                   className={`route-action-btn ${showRouteSteps ? 'active' : ''}`}
                   onClick={() => setShowRouteSteps((prev) => !prev)}
-                  title="Toggle step-by-step guidance"
                 >
                   <FacilityIcon iconKey="list" size={11} strokeWidth={2.4} />
-                  <span>Steps</span>
+                  <span>{t(lang, 'steps')}</span>
                 </button>
                 {multiFloorPlan.currentLeg === 2 && (
                   <button
                     className="route-action-btn arrived"
                     onClick={handleMarkArrived}
-                    title="Mark arrival and update your location"
                   >
                     <FacilityIcon iconKey="check" size={11} strokeWidth={2.6} />
-                    <span>Arrived</span>
+                    <span>{t(lang, 'arrived')}</span>
                   </button>
                 )}
                 <button
@@ -2250,12 +2498,11 @@ export default function StationMap() {
                   }}
                 >
                   <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
-                  <span>Clear</span>
+                  <span>{t(lang, 'clear')}</span>
                 </button>
               </div>
             </div>
 
-            {/* Loadout-Aware ETA & Pace Strip */}
             <div className="route-eta-strip">
               <span className="eta-primary-pill">
                 <FacilityIcon iconKey={HUD_ICON_MAP[loadoutMode] || 'standard'} size={12} strokeWidth={2.2} />
@@ -2264,10 +2511,10 @@ export default function StationMap() {
               </span>
               <span className="eta-meta-pill">{routeGuidance.metrics.paceLabel}</span>
               {routeGuidance.metrics.liftSec > 0 && (
-                <span className="eta-meta-pill">+lift wait</span>
+                <span className="eta-meta-pill">{t(lang, 'liftWait')}</span>
               )}
               {routeGuidance.metrics.crowdSlowdown && (
-                <span className="eta-meta-pill crowd">Busy pace</span>
+                <span className="eta-meta-pill crowd">{t(lang, 'busyPace')}</span>
               )}
             </div>
 
@@ -2275,13 +2522,12 @@ export default function StationMap() {
               <button
                 className={`mf-step ${multiFloorPlan.currentLeg === 1 ? 'active' : 'done'}`}
                 onClick={() => handleSelectPlanLeg(1)}
-                title="View Leg 1 on origin floor"
               >
                 <span className="mf-step-badge">
                   {multiFloorPlan.currentLeg > 1 ? <FacilityIcon iconKey="check" size={11} strokeWidth={2.6} /> : '1'}
                 </span>
                 <div className="mf-step-text">
-                  <strong>{formatFloor(multiFloorPlan.originFloor)} Walk</strong>
+                  <strong>{t(lang, 'walkLabel', formatFloor(multiFloorPlan.originFloor))}</strong>
                   <span>{multiFloorPlan.transferElevator.name} (~{routeGuidance.leg1M}m)</span>
                 </div>
               </button>
@@ -2289,13 +2535,12 @@ export default function StationMap() {
               <button
                 className={`mf-board-btn ${multiFloorPlan.currentLeg === 1 ? 'ready' : 'done'}`}
                 onClick={() => handleBoardTransferLift(multiFloorPlan)}
-                title={`Take ${multiFloorPlan.transferElevator.name} to ${formatFloor(multiFloorPlan.destFloor)}`}
               >
                 <FacilityIcon iconKey="elevator" size={14} strokeWidth={2.3} />
                 <span>
                   {multiFloorPlan.currentLeg === 1
-                    ? `Board → ${formatFloor(multiFloorPlan.destFloor)}`
-                    : `${formatFloor(multiFloorPlan.destFloor)} Arrived`}
+                    ? t(lang, 'boardTo', formatFloor(multiFloorPlan.destFloor))
+                    : t(lang, 'floorArrived', formatFloor(multiFloorPlan.destFloor))}
                 </span>
                 {multiFloorPlan.currentLeg === 1 && (
                   <FacilityIcon iconKey={planGoingUp ? 'chevronUp' : 'chevronDown'} size={13} strokeWidth={2.6} />
@@ -2305,11 +2550,10 @@ export default function StationMap() {
               <button
                 className={`mf-step ${multiFloorPlan.currentLeg === 2 ? 'active' : 'upcoming'}`}
                 onClick={() => handleSelectPlanLeg(2)}
-                title="Jump to Leg 2 on destination floor"
               >
                 <span className="mf-step-badge">2</span>
                 <div className="mf-step-text">
-                  <strong>{formatFloor(multiFloorPlan.destFloor)} Arrive</strong>
+                  <strong>{t(lang, 'arriveLabel', formatFloor(multiFloorPlan.destFloor))}</strong>
                   <span>{multiFloorPlan.destination.name} (~{routeGuidance.leg2M}m)</span>
                 </div>
               </button>
@@ -2319,14 +2563,14 @@ export default function StationMap() {
               {headingSummary && (
                 <span style={{ color: '#fef08a', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                   <FacilityIcon iconKey="compass" size={12} strokeWidth={2.2} />
-                  <span>{stripEmojiPrefix(headingSummary)}</span>
+                  <span>{headingSummary}</span>
                 </span>
               )}
               {routeGuidance.crossesGateNow && (
-                <span className="zone-pill-mini paid">WIDE IC GATE</span>
+                <span className="zone-pill-mini paid">{t(lang, 'wideIcGate')}</span>
               )}
               {multiFloorPlan.transferElevator.isDirect && (
-                <span className="zone-pill-mini free">DIRECT LIFT</span>
+                <span className="zone-pill-mini free">{t(lang, 'directLift')}</span>
               )}
             </div>
 
@@ -2350,7 +2594,7 @@ export default function StationMap() {
           </div>
         )}
 
-        {/* SINGLE-FLOOR ROUTE CARD (with Loadout ETA, Step-by-Step Guidance & Arrived button) */}
+        {/* SINGLE-FLOOR ROUTE CARD */}
         {startSpot && targetDest && !multiFloorPlan && routeGuidance && !ridingMessage && (
           <div className="singlefloor-route-card">
             <div className="singlefloor-route-top">
@@ -2363,25 +2607,23 @@ export default function StationMap() {
                 <button
                   className={`route-action-btn ${showRouteSteps ? 'active' : ''}`}
                   onClick={() => setShowRouteSteps((prev) => !prev)}
-                  title="Toggle step-by-step guidance"
                 >
                   <FacilityIcon iconKey="list" size={11} strokeWidth={2.4} />
-                  <span>Steps</span>
+                  <span>{t(lang, 'steps')}</span>
                 </button>
                 <button
                   className="route-action-btn arrived"
                   onClick={handleMarkArrived}
-                  title="Mark arrival and update your location"
                 >
                   <FacilityIcon iconKey="check" size={11} strokeWidth={2.6} />
-                  <span>Arrived</span>
+                  <span>{t(lang, 'arrived')}</span>
                 </button>
                 <button
                   className="route-action-btn"
                   onClick={() => { setTargetDest(null); setActiveElevator(null); setEscapeActive(false); }}
                 >
                   <FacilityIcon iconKey="close" size={11} strokeWidth={2.4} />
-                  <span>Clear</span>
+                  <span>{t(lang, 'clear')}</span>
                 </button>
               </div>
             </div>
@@ -2394,23 +2636,23 @@ export default function StationMap() {
               </span>
               <span className="eta-meta-pill on-gradient">{routeGuidance.metrics.paceLabel}</span>
               {routeGuidance.crossesGateNow && (
-                <span className="zone-pill-mini paid">WIDE IC GATE</span>
+                <span className="zone-pill-mini paid">{t(lang, 'wideIcGate')}</span>
               )}
               {routeGuidance.metrics.crowdSlowdown && (
-                <span className="eta-meta-pill crowd">Busy pace</span>
+                <span className="eta-meta-pill crowd">{t(lang, 'busyPace')}</span>
               )}
             </div>
 
             {headingSummary && (
               <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#fef08a', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                 <FacilityIcon iconKey="compass" size={12} strokeWidth={2.1} />
-                <span>{stripEmojiPrefix(headingSummary)}</span>
+                <span>{headingSummary}</span>
               </div>
             )}
 
             {!showRouteSteps && routeBreadcrumbs.length > 0 && (
               <div style={{ fontSize: '0.72rem', fontWeight: 700, opacity: 0.96, display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
-                <span style={{ color: '#e0f2fe' }}>Signs:</span>
+                <span style={{ color: '#e0f2fe' }}>{t(lang, 'signsPrefix')}</span>
                 {routeBreadcrumbs.map((lm, i) => (
                   <span key={lm.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                     <FacilityIcon iconKey={resolveLandmarkIconKey(lm)} size={12} strokeWidth={2.1} />
@@ -2448,17 +2690,17 @@ export default function StationMap() {
                 <FacilityIcon iconKey="elevator" size={15} strokeWidth={2.2} />
                 <span>{activeElevator.name}</span>
                 <span className={`zone-pill-mini ${activeElevator.isPaid ? 'paid' : 'free'}`}>
-                  {activeElevator.isPaid ? 'IC PAID' : 'FREE'}
+                  {activeElevator.isPaid ? t(lang, 'paidZone') : t(lang, 'freeShort')}
                 </span>
               </span>
               {activeElevStreetAccess && (
                 <span className={`street-access-badge ${activeElevStreetAccess.isDirect ? 'direct' : 'transfer'}`}>
-                  {stripEmojiPrefix(activeElevStreetAccess.label)}
+                  {activeElevAccessLabel}
                 </span>
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '0.74rem', color: '#94a3b8', fontWeight: 700 }}>Ride to:</span>
+              <span style={{ fontSize: '0.74rem', color: '#94a3b8', fontWeight: 700 }}>{t(lang, 'rideTo')}</span>
               {activeElevator.levels.filter((l) => l !== selectedFloor).map((lvl) => {
                 const isGoingUp = parseFloat(lvl) > parseFloat(selectedFloor === 'ALL' ? '0' : selectedFloor);
                 return (
@@ -2499,7 +2741,7 @@ export default function StationMap() {
         style={{ position: 'relative', zIndex: 2, height: '100%', width: '100%' }}
       />
 
-      {/* LAYER 2: On-screen navigation graphics (direction cone, glowing route line, and non-overlapping pointer lines) */}
+      {/* LAYER 2: On-screen navigation graphics */}
       <svg
         data-tick={cameraTick}
         style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 3, pointerEvents: 'none' }}
@@ -2597,7 +2839,7 @@ export default function StationMap() {
         ))}
       </svg>
 
-      {/* LAYER 3: Floating signs, non-overlapping room names, bilingual station landmarks, and screen-edge direction arrows */}
+      {/* LAYER 3: Floating signs, room names, bilingual station landmarks, and edge magnets */}
       <div style={{ position: 'absolute', inset: 0, zIndex: 4, pointerEvents: 'none', overflow: 'hidden' }}>
         {placedSideSigns.map((side) => (
           <div
@@ -2615,55 +2857,62 @@ export default function StationMap() {
               style={{ background: side.bg, border: `2px solid ${side.border}` }}
             >
               {side.isLeft && <FacilityIcon iconKey="arrowLeft" size={13} strokeWidth={2.4} />}
-              <span>{side.label} • {side.ja}</span>
+              <span>{lang === 'ja' ? `${side.ja} • ${side.label}` : `${side.label} • ${side.ja}`}</span>
               {!side.isLeft && <FacilityIcon iconKey="arrowRight" size={13} strokeWidth={2.4} />}
             </div>
           </div>
         ))}
 
         {placedRoomLabels.map((lbl) => {
-          const cleanRoomName = stripEmojiPrefix(lbl.name);
-          const accent = getTransitAccentColor(lbl.name);
-          return (
-            <div
-              key={lbl.id}
-              style={{
-                position: 'absolute',
-                left: `${lbl.x}px`,
-                top: `${lbl.y}px`,
-                transform: 'translate(-50%, -50%)',
-                zIndex: 8
-              }}
-            >
-              <div
-                className="room-dodged-pill"
-                style={{
-                  border: `1.5px solid ${accent || lbl.color}`,
-                  opacity: activeRoutePoints ? 0.58 : 1
-                }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setStartSpot({ name: cleanRoomName, coords: lbl.coords, isPaid: lbl.isPaid });
-                  triggerPuckPeek();
-                }}
-              >
-                <FacilityIcon
-                  iconKey={resolveRoomIconKey(lbl.name)}
-                  size={14}
-                  strokeWidth={2.1}
-                  style={{ color: accent || '#cbd5e1' }}
-                />
-                <span>{cleanRoomName}</span>
-                <span className={`zone-pill-mini ${lbl.isPaid ? 'paid' : 'free'}`}>
-                  {lbl.isPaid ? 'IC PAID' : 'FREE'}
-                </span>
-              </div>
-            </div>
-          );
-        })}
+       const cleanRoomName = stripEmojiPrefix(lbl.name);
+       const displayRoomName = lang === 'ja' && lbl.nameJa ? lbl.nameJa : cleanRoomName;
+       const secondaryRoomJa = lang === 'en' && lbl.nameJa ? lbl.nameJa.split(' ')[0] : '';
+       const accent = getTransitAccentColor(lbl.name);
+       return (
+         <div
+           key={lbl.id}
+           style={{
+             position: 'absolute',
+             left: `${lbl.x}px`,
+             top: `${lbl.y}px`,
+             transform: 'translate(-50%, -50%)',
+             zIndex: 8
+           }}
+         >
+           <div
+             className="room-dodged-pill"
+             style={{
+               border: `1.5px solid ${accent || lbl.color}`,
+               opacity: activeRoutePoints ? 0.58 : 1
+             }}
+             onClick={(e) => {
+               e.stopPropagation();
+               setStartSpot({ name: displayRoomName, coords: lbl.coords, isPaid: lbl.isPaid });
+               triggerPuckPeek();
+             }}
+           >
+             <FacilityIcon
+               iconKey={resolveRoomIconKey(lbl.name)}
+               size={14}
+               strokeWidth={2.1}
+               style={{ color: accent || '#cbd5e1' }}
+             />
+             <span>{displayRoomName}</span>
+             {secondaryRoomJa && <span className="room-ja-sub">{secondaryRoomJa}</span>}
+             <span className={`zone-pill-mini ${lbl.isPaid ? 'paid' : 'free'}`}>
+               {lbl.isPaid ? t(lang, 'paidZone') : t(lang, 'freeShort')}
+             </span>
+           </div>
+         </div>
+       );
+     })}
 
         {placedLandmarks.map((lm) => {
-          const sinceTag = /^\d{4}$/.test(lm.since) ? `Est. ${lm.since}` : lm.since;
+          const sinceTag = /^\d{4}$/.test(lm.since)
+            ? lang === 'ja'
+              ? `${lm.since}年`
+              : `Est. ${lm.since}`
+            : lm.since;
           const lmIconKey = resolveLandmarkIconKey(lm);
           return (
             <div
@@ -2696,19 +2945,18 @@ export default function StationMap() {
                   </div>
                   <button
                     className="im-here-btn"
-                    title="Set this landmark as your current location"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleSetLandmarkAsHere(lm);
                     }}
                   >
-                    I&apos;m Here
+                    {t(lang, 'imHere')}
                   </button>
                 </div>
               ) : (
                 <div
                   className={`landmark-icon-chip ${lm.isOnRoute ? 'on-route' : ''}`}
-                  title={`${lm.ja} • ${lm.label} — Tap to match overhead sign`}
+                  title={`${lm.ja} • ${lm.label}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     triggerLandmarkPeek(lm.id);
@@ -2721,7 +2969,6 @@ export default function StationMap() {
           );
         })}
 
-        {/* Arrows pinned to the edges of the screen pointing toward exits and your destination */}
         {edgeMagnets.map((mag) => (
           <div
             key={mag.id}
@@ -2735,7 +2982,7 @@ export default function StationMap() {
           >
             <button
               className={`edge-magnet-pill ${mag.isDest ? 'is-dest' : ''}`}
-              title={`Tap to pan toward ${mag.label} (~${mag.distM}m)`}
+              title={`${mag.label} (~${mag.distM}m)`}
               onClick={(e) => {
                 e.stopPropagation();
                 mapRef.current?.easeTo({
@@ -2766,14 +3013,14 @@ export default function StationMap() {
             <div className="intel-drawer-header">
               <strong className="intel-drawer-title">
                 <FacilityIcon iconKey="intel" size={18} strokeWidth={2.2} />
-                <span>Live ODPT Station Intel</span>
+                <span>{t(lang, 'intelTitle')}</span>
               </strong>
               <button
                 className="intel-drawer-close"
                 onClick={() => setShowIntelDrawer(false)}
               >
                 <FacilityIcon iconKey="close" size={13} strokeWidth={2.4} />
-                <span>Close</span>
+                <span>{t(lang, 'close')}</span>
               </button>
             </div>
             <StationDetail
@@ -2781,6 +3028,7 @@ export default function StationMap() {
               name={STATIONS[station].apiName}
               availableOperators={STATIONS[station].operators || ['JR-East']}
               onSelectOperator={setSelectedOperator}
+              lang={lang}
               onSelectStationFeature={(feat) => {
                 try {
                   const { stationKey, operator: opCode } = registerDynamicStation(feat);
@@ -2796,7 +3044,74 @@ export default function StationMap() {
         </div>
       )}
 
-      {/* Dark mode Bilingual 1,300+ Station Search Modal */}
+      {/* 1-Tap Demo Scenarios & Shareable Link Modal */}
+      {showDemoModal && (
+        <div className="station-search-backdrop" onClick={() => setShowDemoModal(false)}>
+          <div className="demo-scenarios-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="demo-modal-header">
+              <div>
+                <div className="demo-modal-title">
+                  <FacilityIcon iconKey="star" size={16} strokeWidth={2.3} style={{ color: '#facc15' }} />
+                  <span>{t(lang, 'demosTitle')}</span>
+                </div>
+                <div className="demo-modal-sub">{t(lang, 'demosSubtitle')}</div>
+              </div>
+              <button className="station-search-close" onClick={() => setShowDemoModal(false)}>
+                {t(lang, 'close')}
+              </button>
+            </div>
+
+            <div className="demo-cards-grid">
+              {DEMO_SCENARIOS.map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  className="demo-scenario-card"
+                  onClick={() => applyDemoScenario(sc)}
+                >
+                  <div className="demo-card-top">
+                    <span className="demo-card-icon">
+                      <FacilityIcon iconKey={sc.iconKey} size={16} strokeWidth={2.2} />
+                    </span>
+                    <span className="demo-card-badge">
+                      {lang === 'ja' ? sc.badgeJa : sc.badgeEn}
+                    </span>
+                  </div>
+                  <div className="demo-card-title">
+                    {lang === 'ja' ? sc.titleJa : sc.titleEn}
+                  </div>
+                  <div className="demo-card-desc">
+                    {lang === 'ja' ? sc.descJa : sc.descEn}
+                  </div>
+                  <div className="demo-card-cta">
+                    <span>{t(lang, 'launchScenario')}</span>
+                    <FacilityIcon iconKey="arrowRight" size={12} strokeWidth={2.5} />
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="demo-modal-footer">
+              <button
+                type="button"
+                className="demo-share-btn"
+                onClick={() => {
+                  handleCopyShareLink();
+                  setShowDemoModal(false);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                </svg>
+                <span>{t(lang, 'copyCurrentLink')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dark Bilingual 1,300+ Station Search Modal */}
       {showSearchModal && (
         <div className="station-search-backdrop" onClick={() => setShowSearchModal(false)}>
           <div className="station-search-modal" onClick={(e) => e.stopPropagation()}>
@@ -2809,7 +3124,7 @@ export default function StationMap() {
                   className="station-search-input"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={`Search ${allOdptStations.length.toLocaleString()} stations (English, 日本語, or operator)...`}
+                  placeholder={t(lang, 'searchPlaceholderModal', allOdptStations.length.toLocaleString())}
                 />
                 {searchQuery && (
                   <button className="station-search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
@@ -2817,16 +3132,17 @@ export default function StationMap() {
                   </button>
                 )}
               </div>
-              <button className="station-search-close" onClick={() => setShowSearchModal(false)}>Close</button>
+              <button className="station-search-close" onClick={() => setShowSearchModal(false)}>
+                {t(lang, 'close')}
+              </button>
             </div>
 
-            {/* Operator Filter Strip */}
             <div className="station-search-ops">
               <button
                 className={`search-op-pill ${searchOpFilter === 'ALL' ? 'active' : ''}`}
                 onClick={() => setSearchOpFilter('ALL')}
               >
-                All ({allOdptStations.length})
+                {t(lang, 'allCount', allOdptStations.length)}
               </button>
               {odptOperators.map((op) => (
                 <button
@@ -2839,12 +3155,11 @@ export default function StationMap() {
               ))}
             </div>
 
-            {/* 3D Blueprint Hubs Quick Picks */}
             {!searchQuery && searchOpFilter === 'ALL' && (
               <div className="station-search-flagships">
                 <span className="flagship-label">
                   <FacilityIcon iconKey="star" size={12} strokeWidth={2.2} />
-                  <span>3D Flagship Hubs</span>
+                  <span>{t(lang, 'flagshipHubs')}</span>
                 </span>
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                   {FLAGSHIP_KEYS.map((key) => (
@@ -2853,18 +3168,19 @@ export default function StationMap() {
                       className={`station-pill ${station === key ? 'active' : ''}`}
                       onClick={() => handleSelectStation(key, STATIONS[key].operators[0])}
                     >
-                      {STATIONS[key].name} ({STATIONS[key].nameJa})
+                      {lang === 'ja'
+                        ? `${STATIONS[key].nameJa} (${STATIONS[key].name})`
+                        : `${STATIONS[key].name} (${STATIONS[key].nameJa})`}
                     </button>
                   ))}
                 </div>
               </div>
             )}
 
-            {/* Live Filtered Station Results */}
             <div className="station-search-list">
               {filteredStations.length === 0 ? (
                 <div style={{ padding: '24px 12px', textAlign: 'center', color: '#94a3b8', fontSize: '0.84rem' }}>
-                  No stations matched &ldquo;{searchQuery}&rdquo;. Try an English name, kanji, or switch operator to All.
+                  {t(lang, 'noStationsMatch', searchQuery)}
                 </div>
               ) : (
                 filteredStations.map((feat) => {
@@ -2873,6 +3189,9 @@ export default function StationMap() {
                   const isCurrent =
                     STATIONS[station]?.apiName?.toLowerCase() === (p.name || '').toLowerCase() &&
                     selectedOperator === p.operator;
+                  const rowTitle = lang === 'ja' ? p.name_ja || p.name_en || p.name : p.name_en || p.name;
+                  const rowSubTitle = lang === 'ja' ? p.name_en : p.name_ja;
+                  const busyText = (UI_STRINGS[lang]?.busyShort || UI_STRINGS.en.busyShort)[busy] || busy.toUpperCase();
 
                   return (
                     <button
@@ -2885,19 +3204,21 @@ export default function StationMap() {
                     >
                       <div style={{ textAlign: 'left', minWidth: 0 }}>
                         <div className="search-row-title">
-                          {p.name_en || p.name}
-                          {p.name_ja && <span className="search-row-ja">{p.name_ja}</span>}
+                          {rowTitle}
+                          {rowSubTitle && rowSubTitle !== rowTitle && (
+                            <span className="search-row-ja">{rowSubTitle}</span>
+                          )}
                         </div>
                         <div className="search-row-sub">
                           <span className="search-op-tag">{p.operator}</span>
                           {p.passengers_per_day && (
-                            <span>{(p.passengers_per_day / 1000).toFixed(0)}k/day</span>
+                            <span>{t(lang, 'perDayShort', (p.passengers_per_day / 1000).toFixed(0))}</span>
                           )}
                         </div>
                       </div>
                       <span className={`search-busy-pill ${busy}`}>
                         <span className={`status-dot ${busy}`} aria-hidden="true" />
-                        <span>{busy.toUpperCase()}</span>
+                        <span>{busyText}</span>
                       </span>
                     </button>
                   );
@@ -2911,7 +3232,6 @@ export default function StationMap() {
       <div className={`smart-hub-card ${isHubCollapsed && !isFlipped ? 'collapsed' : ''}`}>
         {!isFlipped ? (
           <>
-            {/* Slide-down / Expand arrow tab */}
             <button
               className="hub-collapse-tab"
               onClick={() => setIsHubCollapsed((prev) => !prev)}
@@ -2920,15 +3240,10 @@ export default function StationMap() {
               <span className="hub-grab-bar" />
               <span className="hub-collapse-label">
                 <FacilityIcon iconKey={isHubCollapsed ? 'chevronUp' : 'chevronDown'} size={13} strokeWidth={2.4} />
-                <span>
-                  {isHubCollapsed
-                    ? 'Controls, Filters & Hubs'
-                    : 'Slide Down for Full 3D Map'}
-                </span>
+                <span>{isHubCollapsed ? t(lang, 'controlsExpand') : t(lang, 'controlsCollapse')}</span>
               </span>
             </button>
 
-            {/* Compact ODPT Live Alert Bar */}
             {stationDetail && (
               <div
                 className="congestion-banner"
@@ -2952,9 +3267,9 @@ export default function StationMap() {
                     )}
                     <span
                       className={`odpt-alert-text ${expandAlertText ? 'expanded' : isHubCollapsed ? 'single-line' : 'two-line'}`}
-                      title={translatedLineAlert}
+                      title={lineAlertText}
                     >
-                      {translatedLineAlert}
+                      {lineAlertText}
                     </span>
                   </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
@@ -2982,7 +3297,7 @@ export default function StationMap() {
                       ))}
                     <span className={`data-source-badge ${stationDetail.isLive ? 'live' : 'demo'}`}>
                       <span className={`status-dot ${stationDetail.isLive ? 'quiet' : 'muted'}`} aria-hidden="true" />
-                      <span>{stationDetail.isLive ? 'LIVE ODPT' : 'DEMO'}</span>
+                      <span>{stationDetail.isLive ? t(lang, 'liveOdpt') : t(lang, 'demo')}</span>
                     </span>
                   </div>
                 </div>
@@ -2992,12 +3307,12 @@ export default function StationMap() {
                     {hasLiveDelay ? (
                       <>
                         <FacilityIcon iconKey="crowded" size={12} strokeWidth={2.2} style={{ color: '#fef08a' }} />
-                        <span>+{stationDetail.congestion.live_delay_minutes}m Delay</span>
+                        <span>{t(lang, 'delayMin', stationDetail.congestion.live_delay_minutes)}</span>
                       </>
                     ) : (
                       <>
                         <span className="status-dot quiet" aria-hidden="true" />
-                        <span>Smooth Flow ({(stationDetail.congestion?.busy_level || 'normal').toUpperCase()})</span>
+                        <span>{t(lang, 'smoothFlow', busyShortLabel)}</span>
                       </>
                     )}
                   </span>
@@ -3009,7 +3324,7 @@ export default function StationMap() {
                         setIsZenMode(true);
                         const [lat, lon] = STATIONS[station].coords;
                         startMultiFloorRoute({
-                          name: '1F South Plaza & Oasis',
+                          name: lang === 'ja' ? '1F 南口休憩スペース' : '1F South Plaza & Oasis',
                           coords: [lon, lat - 0.00075],
                           isPaid: false,
                           floor: '0',
@@ -3033,17 +3348,17 @@ export default function StationMap() {
                       }}
                     >
                       <FacilityIcon iconKey="oasis" size={12} strokeWidth={2.2} />
-                      <span>1F Oasis Escape</span>
+                      <span>{t(lang, 'oasisEscape')}</span>
                     </button>
                   ) : (
                     <span style={{ fontSize: '0.68rem', opacity: 0.78, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
                       {expandAlertText ? (
                         <>
                           <FacilityIcon iconKey="chevronUp" size={11} strokeWidth={2.4} />
-                          <span>Less</span>
+                          <span>{t(lang, 'less')}</span>
                         </>
                       ) : (
-                        'Tap for details'
+                        t(lang, 'tapForDetails')
                       )}
                     </span>
                   )}
@@ -3051,7 +3366,6 @@ export default function StationMap() {
               </div>
             )}
 
-            {/* Always-Accessible Quick Search, Street Exit & Intel Row */}
             <div className="peek-action-row">
               <button
                 className="station-search-trigger"
@@ -3059,7 +3373,7 @@ export default function StationMap() {
               >
                 <FacilityIcon iconKey="search" size={14} strokeWidth={2.2} style={{ color: '#38bdf8' }} />
                 <span className="search-trigger-text">
-                  {STATIONS[station].name} ({selectedOperator}) — Search {allOdptStations.length.toLocaleString()} stations
+                  {t(lang, 'searchPlaceholderShort', activeStationDisplayName, selectedOperator, allOdptStations.length.toLocaleString())}
                 </span>
                 <FacilityIcon iconKey="chevronDown" size={13} strokeWidth={2.4} style={{ color: '#94a3b8' }} />
               </button>
@@ -3067,19 +3381,26 @@ export default function StationMap() {
                 <button
                   onClick={handleQuickStreetExit}
                   className="station-pill hud-btn-inline street-exit-quick-btn"
-                  title="Plan step-free elevator route to nearest 1F street exit"
                 >
                   <FacilityIcon iconKey="exit" size={13} strokeWidth={2.3} />
-                  <span>1F Exit</span>
+                  <span>{t(lang, 'exit1fBtn')}</span>
                 </button>
               )}
+              <button
+                onClick={() => setShowDemoModal(true)}
+                className="station-pill hud-btn-inline demo-trigger-btn"
+                title={t(lang, 'demosTitle')}
+              >
+                <FacilityIcon iconKey="star" size={13} strokeWidth={2.2} />
+                <span>{t(lang, 'demosBtn')}</span>
+              </button>
               <button
                 onClick={() => setShowIntelDrawer(true)}
                 className="station-pill hud-btn-inline"
                 style={{ background: '#0ea5e9', color: '#ffffff', flexShrink: 0 }}
               >
                 <FacilityIcon iconKey="intel" size={13} strokeWidth={2.2} />
-                <span>Intel</span>
+                <span>{t(lang, 'intelBtn')}</span>
               </button>
               {isHubCollapsed && (
                 <button
@@ -3089,18 +3410,16 @@ export default function StationMap() {
                   }}
                   className="station-pill hud-btn-inline"
                   style={{ background: '#3b82f6', color: '#ffffff', flexShrink: 0 }}
-                  title="Open floor & multi-floor destination directory"
                 >
                   <FacilityIcon iconKey="list" size={13} strokeWidth={2.2} />
-                  <span>Route</span>
+                  <span>{t(lang, 'routeBtn')}</span>
                 </button>
               )}
             </div>
 
-            {/* Expandable Controls Section (Within Peek Mode) */}
             {!isHubCollapsed && (
               <>
-                <div className="loadout-strip" role="group" aria-label="Traveler accessibility loadout">
+                <div className="loadout-strip" role="group" aria-label={lang === 'ja' ? '移動モード' : 'Traveler accessibility loadout'}>
                   {LOADOUT_MODES.map((mode) => (
                     <button
                       key={mode.id}
@@ -3108,7 +3427,7 @@ export default function StationMap() {
                       onClick={() => setLoadoutMode(mode.id)}
                     >
                       <FacilityIcon iconKey={HUD_ICON_MAP[mode.id] || 'standard'} size={14} />
-                      <span>{stripEmojiPrefix(mode.label)}</span>
+                      <span>{stripEmojiPrefix(getLocalizedLoadoutLabel(mode, lang))}</span>
                     </button>
                   ))}
                 </div>
@@ -3124,7 +3443,7 @@ export default function StationMap() {
                     }}
                   >
                     <FacilityIcon iconKey={activeFilters.length === 0 ? 'check' : 'reset'} size={13} />
-                    <span>{activeFilters.length === 0 ? 'All Pins' : 'Reset'}</span>
+                    <span>{activeFilters.length === 0 ? t(lang, 'allPins') : t(lang, 'reset')}</span>
                   </button>
                   {FILTER_CHIPS.map((chip) => {
                     const isSelected = activeFilters.includes(chip.id);
@@ -3135,7 +3454,7 @@ export default function StationMap() {
                         onClick={() => toggleFilter(chip.id)}
                       >
                         <FacilityIcon iconKey={HUD_ICON_MAP[chip.id] || 'elevator'} size={13} />
-                        <span>{stripEmojiPrefix(chip.label)}</span>
+                        <span>{stripEmojiPrefix(getLocalizedFilterLabel(chip, lang))}</span>
                       </button>
                     );
                   })}
@@ -3148,15 +3467,15 @@ export default function StationMap() {
                       className={`station-pill ${station === key ? 'active' : ''}`}
                       onClick={() => handleSelectStation(key, STATIONS[key].operators[0])}
                     >
-                      {STATIONS[key].name}
+                      {lang === 'ja' ? STATIONS[key].nameJa || STATIONS[key].name : STATIONS[key].name}
                     </button>
                   ))}
                 </div>
 
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '6px' }}>
                   <button onClick={() => setIsZenMode(!isZenMode)} className={`zen-toggle-btn hud-btn-inline ${isZenMode ? 'active' : ''}`} style={{ flex: 1 }}>
                     <FacilityIcon iconKey="zen" size={14} strokeWidth={2.2} />
-                    <span>{isZenMode ? 'Exit Zen' : 'Zen'}</span>
+                    <span>{isZenMode ? t(lang, 'exitZen') : t(lang, 'zen')}</span>
                   </button>
                   <button
                     onClick={() => setShowLabels(!showLabels)}
@@ -3164,7 +3483,19 @@ export default function StationMap() {
                     style={{ flex: 1, background: showLabels ? '#0d9488' : '#334155' }}
                   >
                     <FacilityIcon iconKey="tag" size={14} strokeWidth={2.1} />
-                    <span>{showLabels ? 'Signs: ON' : 'Signs: OFF'}</span>
+                    <span>{showLabels ? t(lang, 'signsOn') : t(lang, 'signsOff')}</span>
+                  </button>
+                  <button
+                    onClick={handleCopyShareLink}
+                    className="zen-toggle-btn hud-btn-inline"
+                    style={{ flex: 0.9, background: '#1e293b', border: '1px solid #475569' }}
+                    title={t(lang, 'copyCurrentLink')}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                    </svg>
+                    <span>{t(lang, 'shareBtn')}</span>
                   </button>
                   <button
                     onClick={() => {
@@ -3172,10 +3503,10 @@ export default function StationMap() {
                       setIsFlipped(true);
                     }}
                     className="zen-toggle-btn hud-btn-inline"
-                    style={{ flex: 1.2, background: '#3b82f6' }}
+                    style={{ flex: 1.15, background: '#3b82f6' }}
                   >
                     <FacilityIcon iconKey="layers" size={14} strokeWidth={2.2} />
-                    <span>Routes &amp; List</span>
+                    <span>{t(lang, 'routesAndList')}</span>
                   </button>
                 </div>
               </>
@@ -3186,7 +3517,7 @@ export default function StationMap() {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
               <strong style={{ fontSize: '0.96rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <FacilityIcon iconKey="landmark" size={16} strokeWidth={2.2} style={{ color: '#38bdf8' }} />
-                <span>{STATIONS[station].name} Routes</span>
+                <span>{t(lang, 'routesTitle', activeStationDisplayName)}</span>
               </strong>
               <button
                 onClick={() => setIsFlipped(false)}
@@ -3194,25 +3525,24 @@ export default function StationMap() {
                 style={{ background: '#334155', color: 'white', border: 'none', padding: '5px 11px', borderRadius: '999px', fontSize: '0.76rem', fontWeight: 'bold', cursor: 'pointer' }}
               >
                 <FacilityIcon iconKey="arrowLeft" size={13} strokeWidth={2.4} />
-                <span>Back to Map</span>
+                <span>{t(lang, 'backToMap')}</span>
               </button>
             </div>
 
-            {/* Scope Toggle: Current Floor vs All Floors & Exits (Multi-Floor Routing) */}
             <div className="directory-scope-tabs">
               <button
                 className={`dir-scope-tab ${directoryScope === 'all' ? 'active' : ''}`}
                 onClick={() => setDirectoryScope('all')}
               >
                 <FacilityIcon iconKey="layers" size={12} strokeWidth={2.2} />
-                <span>All Floors &amp; Exits ({allFloorsDestinations.length})</span>
+                <span>{t(lang, 'allFloorsAndExits', allFloorsDestinations.length)}</span>
               </button>
               <button
                 className={`dir-scope-tab ${directoryScope === 'floor' ? 'active' : ''}`}
                 onClick={() => setDirectoryScope('floor')}
               >
                 <FacilityIcon iconKey="list" size={12} strokeWidth={2.2} />
-                <span>{formatFloor(selectedFloor)} Only ({floorChecklist.length})</span>
+                <span>{t(lang, 'floorOnly', getLocalizedFloorName(selectedFloor, lang), floorChecklist.length)}</span>
               </button>
             </div>
 
@@ -3236,19 +3566,19 @@ export default function StationMap() {
                         </span>
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 'bold', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span>{dest.name}</span>
+                            <span>{lang === 'ja' && dest.nameJa ? `${dest.nameJa} (${dest.name})` : dest.nameJa ? `${dest.name} • ${dest.nameJa}` : dest.name}</span>
                             <span className="dir-floor-chip" style={{ background: getFloorColor(dest.floor) }}>
                               {formatFloor(dest.floor)}
                             </span>
                           </div>
                           <div style={{ fontSize: '0.71rem', color: '#94a3b8' }}>
-                            {dest.kind} • {dest.isPaid ? 'IC Paid Zone' : 'Free Zone'}
+                            {getLocalizedKind(dest.kind, lang)} • {dest.isPaid ? t(lang, 'icPaidFull') : t(lang, 'freeFull')}
                           </div>
                         </div>
                       </div>
                       <span className={`dir-route-cta ${needsLift ? 'multi' : ''}`}>
                         {needsLift && <FacilityIcon iconKey="elevator" size={12} strokeWidth={2.3} />}
-                        <span>{needsLift ? 'Lift Route' : 'Route'}</span>
+                        <span>{needsLift ? t(lang, 'liftRoute') : t(lang, 'routeAction')}</span>
                         <FacilityIcon iconKey="arrowRight" size={12} strokeWidth={2.4} />
                       </span>
                     </div>
@@ -3257,6 +3587,16 @@ export default function StationMap() {
               ) : (
                 floorChecklist.map((item) => {
                   const accessTag = item.properties.isElevator ? getElevatorStreetAccess(item.properties.levels) : null;
+                  const accessText = accessTag
+                    ? accessTag.isDirect
+                      ? t(lang, 'directToStreet')
+                      : (() => {
+                          const nums = (item.properties.levels || []).map((l) => parseFloat(l)).filter((n) => !Number.isNaN(n));
+                          const highest = nums.length > 0 ? Math.max(...nums) : -1;
+                          return t(lang, 'transferRequired', formatFloor(String(highest)));
+                        })()
+                    : null;
+
                   return (
                     <div
                       key={item.properties.id}
@@ -3296,13 +3636,13 @@ export default function StationMap() {
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 'bold', fontSize: '0.86rem' }}>{item.properties.name}</div>
                           <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                            {item.properties.kind} • {item.properties.isPaidZone ? 'IC Paid Zone' : 'Free Zone'}
-                            {accessTag ? ` • ${stripEmojiPrefix(accessTag.label)}` : ''}
+                            {getLocalizedKind(item.properties.kind, lang)} • {item.properties.isPaidZone ? t(lang, 'icPaidFull') : t(lang, 'freeFull')}
+                            {accessText ? ` • ${accessText}` : ''}
                           </div>
                         </div>
                       </div>
                       <span style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: 'bold', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                        <span>Route</span>
+                        <span>{t(lang, 'routeAction')}</span>
                         <FacilityIcon iconKey="arrowRight" size={13} strokeWidth={2.4} />
                       </span>
                     </div>
