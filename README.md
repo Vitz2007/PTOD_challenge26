@@ -8,21 +8,63 @@ luggage, older travellers, and anyone who wants to avoid crowds.
 ## Goals
 
 1. **Station facility info:** show where a station's elevators, escalators,
-   slopes and step-free paths are.
+   slopes, wide IC gates, baby rooms, lockers, and step-free paths are across
+   multiple floors.
 2. **Real-time congestion:** highlight the busy areas of a station right now,
    and point users to quieter, open spaces in the station.
 
+## Key frontend features
+
+- **3D multi-floor station explorer (MapLibre GL + deck.gl):** extruded floor
+  layouts from `3F` down to `B5F`, vertical elevator shafts, platform car-to-lift
+  markers, and an `ALL` 3D stacked view.
+- **2-leg multi-floor step-free routing:** automatically selects the best
+  transfer elevator between floors, animates the floor-to-floor lift ride, and
+  chains Leg 1 (Walk → Lift) into Leg 2 (Lift → Exit/Facility).
+- **Traveler loadouts & pace-aware ETAs:** modes for **Standard**, **Stroller**,
+  **Big Bag**, and **Step-Free (Wheelchair)** that adjust walking speed, lift
+  wait buffers, crowd slowdowns, wide IC gate cues, and pin visibility.
+- **Bilingual `EN / 日本語` UI & signage:** instant toggle across the HUD,
+  stacked JR-style exit badges, platform pills, step-by-step guidance, search
+  modal, and live ODPT Intel drawer.
+- **Live 1,300+ station search & congestion rankings:** search across all 8 ODPT
+  operators in English or Japanese, view live line status bulletins, and tap any
+  ranked station in the Intel drawer to jump straight there.
+- **1-tap demo scenarios & shareable URL state:** built-in **Demos / デモ**
+  launcher and automatic URL query-string sync so exact station, floor, loadout,
+  and language states survive reloads and can be shared directly.
+
+## Try it: deep-linked views
+
+With the dev server running (`http://localhost:5173`), click any link below to
+open a specific station, floor, loadout, and language state directly (or open
+the in-app **Demos / デモ** button for auto-routed walkthroughs):
+
+| Scenario | Deep Link | What It Demonstrates |
+| --- | --- | --- |
+| **Tokyo B2F — Stroller Mode** | [`?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en`](http://localhost:5173/?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en) | Underground `B2F` with escalators dimmed, wide IC gates highlighted, and 1-tap `1F Exit` lift routing |
+| **Tokyo B1F — Zen Calm View** | [`?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en`](http://localhost:5173/?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en) | High-contrast Zen mode highlighting step-free corridors and quiet rest oases during delays |
+| **Shinjuku B1F — Wheelchair (Step-Free)** | [`?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en`](http://localhost:5173/?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en) | Strictly zero-step mode with escalators blocked and step-free pace ETA |
+| **Shibuya — 3D All-Floors X-Ray** | [`?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en`](http://localhost:5173/?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en) | Stacked 3D view of all floors, vertical elevator shafts, and Big Bag locker focus |
+| **Shinagawa — Japanese UI (`日本語`)** | [`?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja`](http://localhost:5173/?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja) | Dynamic ODPT station with Takanawa/Konan signage and full Japanese UI + live ODPT alerts |
+
+Supported URL parameters: `station` (`tokyo`, `shinjuku`, `shibuya`, `ikebukuro`,
+`ueno`, `shinagawa`, etc.), `op` (`JR-East`, `Keikyu`, `Keio`, `Odakyu`, `Tokyu`,
+`Tobu`, `Seibu`, `Sotetsu`), `floor` (`ALL`, `2`, `1`, `0`, `-1`…`-5`), `loadout`
+(`all`, `stroller`, `luggage`, `wheelchair`), `zen` (`1`), and `lang` (`en`, `ja`).
+
 ## Datasets
 
-All data comes from the ODPT challenge API (`https://api-challenge.odpt.org/api/v4`).
-Checked with our key on 2026-11-03:
+All transit data comes from the ODPT challenge API (`https://api-challenge.odpt.org/api/v4`),
+complemented by OpenStreetMap Overpass elevator coordinates. Checked with our key
+on 2026-11-03:
 
 | Need                   | ODPT data type          | Available?                                   |
 | ---------------------- | ----------------------- | -------------------------------------------- |
 | Station-level detail   | `odpt:Station`          | Yes, for all major operators                 |
 | Congestion (baseline)  | `odpt:PassengerSurvey`  | 8 operators, 1,184 stations (see below)      |
 | Congestion (live)      | `odpt:Train`, `odpt:TrainInformation` | Yes (delays and line status, Japanese text) |
-| Accessibility          | `odpt:StationFacility`  | **No**: returns 404; the dump file is not published yet |
+| Accessibility          | `odpt:StationFacility`  | **No**: returns 404; dump file not published yet (supplemented with OSM Overpass + multi-floor blueprints) |
 
 Passenger counts exist for **JR East, Tobu, Tokyu, Seibu, Keikyu, Keio, Odakyu
 and Sotetsu**. Tokyo Metro, Toei and the smaller lines have none, so they are not
@@ -38,12 +80,12 @@ Keio; line status exists for all but Odakyu and Sotetsu.
 
 ## Tech stack
 
-| Layer    | Choice                                     |
-| -------- | ------------------------------------------ |
-| Backend  | Python with FastAPI, calling the ODPT API  |
-| Frontend | React, as a website first                  |
-| Later    | iOS app                                    |
-| Editor   | VS Code                                    |
+| Layer    | Choice                                          |
+| -------- | ----------------------------------------------- |
+| Backend  | Python with FastAPI, calling the ODPT API       |
+| Frontend | React + Vite, MapLibre GL JS + deck.gl 3D       |
+| Later    | iOS app                                         |
+| Editor   | VS Code                                         |
 
 ### Libraries
 
@@ -59,7 +101,8 @@ Keio; line status exists for all but Odakyu and Sotetsu.
 
 - `react` and `react-dom`
 - `vite` (v6, pinned so it runs on Node 22.9): dev server and build
-- `leaflet`, `react-leaflet`, `@tanstack/react-query`
+- `maplibre-gl`, `@deck.gl/core`, `@deck.gl/layers`, `@deck.gl/geo-layers`, `@deck.gl/maplibre`: 3D vector map, floorplans, elevator shafts, and animated route trails
+- `@tanstack/react-query`: API caching and live polling
 - `oxlint`: linter (needs Node 20.19+ or 22.12+)
 
 ## Roadmap
@@ -68,13 +111,14 @@ Keio; line status exists for all but Odakyu and Sotetsu.
 - [x] Station congestion endpoint (yearly busy level plus live delays and status)
 - [x] Tests for congestion logic and API endpoints
 - [x] 8 operators supported, ranked against each other
-- [x] React website (frontend team): HokoNavi map with sample step-free path
-- [x] Backend connected to the frontend's facilities hook
+- [x] 3D multi-floor React map with step-free paths, 2-leg elevator routing, and Overpass elevators
+- [x] Backend connected to frontend station search, congestion banners, and Intel drawer
+- [x] Styling and responsive mobile/desktop HUD design for the website
+- [x] Station view: list of elevators, escalators, slopes, baby rooms, lockers, and step-free paths
+- [x] Congestion view: highlight crowded areas, Zen Calm View, and quiet rest oases
+- [x] Bilingual `EN / 日本語` UI, loadout-aware ETAs, 1-tap demo scenarios, and shareable URL state
 - [ ] Station facilities, once ODPT publishes `odpt:StationFacility`
 - [ ] Tokyo Metro and Toei congestion, if ODPT adds their passenger counts
-- [ ] Styling and design for the website
-- [ ] Station view: list of elevators, escalators, slopes and step-free paths
-- [ ] Congestion view: highlight crowded areas and suggest open spaces
 - [ ] Port to an iOS app
 
 ## Getting started
@@ -139,17 +183,18 @@ To serve the website from the backend at <http://127.0.0.1:8000>, run
 
 The frontend is owned by the frontend team; the backend adapts to what it calls.
 
-| Frontend code | Calls | Backend |
+| Frontend code | Calls | Purpose |
 | --- | --- | --- |
-| `frontend/src/hooks/useStationData.js` → `useStationFacilities` | `http://127.0.0.1:8000/facilities?operator=odpt.Operator: JR East` | `/facilities` (same handler as `/api/v1/facilities`) |
-| `frontend/src/hooks/useStationData.js` → `useOperators` | `/api/v1/operators` | Operator dropdown |
-| `frontend/src/hooks/useStationData.js` → `useMapStations` | `/api/v1/map/stations?operator=JR-East` | Station pins, station search suggestions, busy-level filter |
-| `frontend/src/hooks/useStationData.js` → `useStation` | `/api/v1/stations/{operator}/{name}` | `StationDetail.jsx` panel after clicking a station |
+| `frontend/src/hooks/useOverpassStation.js` → `useOdptOperators` | `/api/v1/operators` | Operator filter pills and Intel drawer tabs |
+| `frontend/src/hooks/useOverpassStation.js` → `useOperatorMapStations` | `/api/v1/map/stations?operator=JR-East` | Per-operator passenger rankings and tap-to-jump |
+| `frontend/src/hooks/useOverpassStation.js` → `useAllOdptStations` | `/api/v1/operators` + `/api/v1/map/stations` | 1,300+ bilingual station search and URL deep-link resolution |
+| `frontend/src/hooks/useOverpassStation.js` → `useStationCongestion` | `/api/v1/stations/{operator}/{name}` | Live status banner and `StationDetail.jsx` Intel drawer |
+| `frontend/src/hooks/useOverpassStation.js` → `useNetworkServiceStatus` | `/api/v1/service-status` | Greater Tokyo network-wide alerts |
 
 - Operators are accepted as `JR-East`, `JR East`, `odpt.Operator:JR-East` or `odpt.Operator: JR East`.
 - CORS allows `http://localhost:5173` (the Vite dev server); change `CORS_ORIGINS` for other hosts.
 - `frontend/vite.config.js` also forwards `/api` to the backend in dev, for relative URLs.
-- The other `/api/v1/...` endpoints are ready for the frontend to use when needed.
+- If the backend is offline, the frontend falls back cleanly to `DEMO` mode while keeping 3D maps and routing functional.
 
 ## API endpoints
 
@@ -165,7 +210,7 @@ The frontend is owned by the frontend team; the backend adapts to what it calls.
 | GET    | `/api/v1/service-status`  | Live status for every line ODPT reports                   |
 
 ```bash
-curl http://127.0.0.1:8000/api/v1/stations/Keio/Shinjuku
+curl [http://127.0.0.1:8000/api/v1/stations/Keio/Shinjuku](http://127.0.0.1:8000/api/v1/stations/Keio/Shinjuku)
 ```
 
 ODPT failures return `502` with a short message. The API key never appears in
@@ -173,7 +218,7 @@ errors or logs.
 
 ## Project structure
 
-```
+```text
 .
 ├── main.py                  # Dev entrypoint (python main.py)
 ├── app/
@@ -190,10 +235,16 @@ errors or logs.
 │   └── api/
 │       ├── deps.py          # Dependency injection
 │       └── routes/          # health.py, stations.py
-├── frontend/                # React website (see frontend/README.md)
+├── frontend/                # React + MapLibre + deck.gl 3D website
 │   └── src/
-│       ├── App.jsx, StationMap.jsx, StationDetail.jsx
-│       └── hooks/           # useStationData.js: calls the backend
+│       ├── App.jsx, StationMap.jsx, StationDetail.jsx, MapStyles.css
+│       ├── hooks/
+│       │   └── useOverpassStation.js   # ODPT + Overpass React Query hooks
+│       └── data/
+│           ├── stationData.js          # Multi-floor layouts, bilingual exits, ETA math
+│           ├── facilityIcons.jsx       # JIS vector SVG icon system
+│           ├── i18n.js                 # EN / JA dictionary & ODPT status translator
+│           └── demoScenarios.js        # 1-tap demo presets
 ├── tests/                   # pytest suite
 ├── requirements.txt         # Runtime dependencies
 ├── requirements-dev.txt     # + test tools
