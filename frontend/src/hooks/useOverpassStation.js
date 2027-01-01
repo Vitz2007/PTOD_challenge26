@@ -1,5 +1,20 @@
 import { useQuery } from '@tanstack/react-query';
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const apiUrl = (path) => `${API_BASE}${path}`;
+
+const fetchJsonWithTimeout = async (url, timeoutMs = 8000) => {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+};
+
 export const FLAGSHIP_KEYS = ['tokyo', 'shinjuku', 'shibuya', 'ikebukuro', 'ueno'];
 
 export const STATIONS = {
@@ -84,7 +99,6 @@ export const translateOdptStatus = (jpStatus, railway) => {
   return `ℹ️ ${lineName || 'Service Notice'}: ${safeStatus}`;
 };
 
-// Adds rectangle polygon builder helper
 const makeRect = (lon1, lat1, lon2, lat2) => [[
   [lon1, lat1], [lon2, lat1], [lon2, lat2], [lon1, lat2], [lon1, lat1]
 ]];
@@ -100,7 +114,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
     const floorLabel = n === 0 ? '1F' : n > 0 ? `${n + 1}F` : `B${Math.abs(n)}F`;
     const shift = (Math.abs(n) % 2 === 1 ? 1 : -1) * 0.00018;
 
-    // Base layer: Terminal building floorplate (dark blueprint style)
     const fw = isUnderground ? 0.0015 : 0.0013;
     const fh = isUnderground ? 0.0011 : 0.0014;
     features.push({
@@ -114,7 +127,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
     });
 
     if (!isUnderground) {
-      // Upper levels (1F-3F): North-south platforms & gate wings
       features.push(
         {
           type: 'Feature',
@@ -154,7 +166,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
         }
       );
     } else {
-      // Underground levels (B1F-B5F): East-west subway halls & concourses
       features.push(
         {
           type: 'Feature',
@@ -186,7 +197,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
       );
     }
 
-    // Navigation: Step-free interior walkway corridor
     features.push({
       type: 'Feature',
       properties: {
@@ -202,7 +212,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
       }
     });
 
-    // Facilities: Corner amenities (slope, escalator, lockers, baby room)
     features.push(
       {
         type: 'Feature',
@@ -227,7 +236,6 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
     );
   });
 
-  // Interactive overlays: Multi-floor elevators, sonar pulses & 1-tap escape route
   features.push(
     {
       type: 'Feature',
@@ -267,15 +275,13 @@ export const buildMultiFloorMap = (coords, floors, stationName) => {
 const fetchOverpass = async (stationKey) => {
   const { bbox, coords, defaultFloors, name } = STATIONS[stationKey] || STATIONS.tokyo;
   const baseFeatures = buildMultiFloorMap(coords, defaultFloors, name);
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
 
   try {
     const query = `[out:json][timeout:5];node["highway"="elevator"](${bbox});out body;`;
-    const res = await fetch(`https://overpass.kumi.systems/api/interpreter?data=${encodeURIComponent(query)}`, { signal: controller.signal });
-    clearTimeout(timeoutId);
-    if (!res.ok) throw new Error('Overpass busy');
-    const data = await res.json();
+    const data = await fetchJsonWithTimeout(
+      `https://overpass.kumi.systems/api/interpreter?data=${encodeURIComponent(query)}`,
+      4500
+    );
 
     const osmElevs = (data.elements || []).slice(0, 10).map((el) => ({
       type: 'Feature',
@@ -283,7 +289,7 @@ const fetchOverpass = async (stationKey) => {
         id: `osm-elev-${el.id}`, isElevator: true, isFacility: true,
         kind: 'Live OSM Elevator', category: 'mobility', icon: '🛗',
         name: el.tags?.name || 'Verified OSM Station Elevator',
-        levels: (el.tags?.level || '0;-1').split(';').map(l => l.trim())
+        levels: (el.tags?.level || '0;-1').split(';').map((l) => l.trim())
       },
       geometry: { type: 'Point', coordinates: [el.lon, el.lat] }
     }));
@@ -298,15 +304,16 @@ const fetchStationCongestion = async (stationKey, operator = 'JR-East') => {
   const stationObj = STATIONS[stationKey];
   const apiName = stationObj ? stationObj.apiName : stationKey;
   try {
-    const res = await fetch(`/api/v1/stations/${encodeURIComponent(operator)}/${encodeURIComponent(apiName)}`);
-    if (!res.ok) throw new Error('Offline');
-    const payload = await res.json();
+    const payload = await fetchJsonWithTimeout(
+      apiUrl(`/api/v1/stations/${encodeURIComponent(operator)}/${encodeURIComponent(apiName)}`),
+      8000
+    );
     return { ...payload, isLive: true };
   } catch {
     const isBusyHub = ['tokyo', 'shinjuku', 'shibuya'].includes((stationKey || '').toLowerCase());
     return {
       isLive: false,
-      name: { en: apiName, ja: apiName },
+      name: { en: apiName, ja: stationObj?.nameJa || apiName },
       operator: { code: operator, name: operator },
       railways: [],
       congestion: {
@@ -331,15 +338,12 @@ export const useStationCongestion = (stationKey, operator = 'JR-East') => useQue
   queryKey: ['congestion', stationKey, operator],
   queryFn: () => fetchStationCongestion(stationKey, operator),
   staleTime: 1000 * 60 * 2,
+  retry: 1
 });
 
 export const useOdptOperators = () => useQuery({
   queryKey: ['odpt-operators'],
-  queryFn: async () => {
-    const res = await fetch('/api/v1/operators');
-    if (!res.ok) throw new Error('Offline');
-    return res.json();
-  },
+  queryFn: () => fetchJsonWithTimeout(apiUrl('/api/v1/operators'), 8000),
   placeholderData: [
     { code: 'JR-East', name: 'JR East' },
     { code: 'Tobu', name: 'Tobu' },
@@ -351,40 +355,34 @@ export const useOdptOperators = () => useQuery({
     { code: 'Sotetsu', name: 'Sotetsu' }
   ],
   staleTime: 1000 * 60 * 60,
+  retry: 1
 });
 
 export const useOperatorMapStations = (operator = 'JR-East') => useQuery({
   queryKey: ['odpt-map-stations', operator],
-  queryFn: async () => {
-    const res = await fetch(`/api/v1/map/stations?operator=${encodeURIComponent(operator)}`);
-    if (!res.ok) throw new Error('Offline');
-    return res.json();
-  },
+  queryFn: () => fetchJsonWithTimeout(apiUrl(`/api/v1/map/stations?operator=${encodeURIComponent(operator)}`), 9000),
   staleTime: 1000 * 60 * 30,
+  retry: 1
 });
 
 export const useNetworkServiceStatus = () => useQuery({
   queryKey: ['odpt-network-status'],
-  queryFn: async () => {
-    const res = await fetch('/api/v1/service-status');
-    if (!res.ok) throw new Error('Offline');
-    return res.json();
-  },
+  queryFn: () => fetchJsonWithTimeout(apiUrl('/api/v1/service-status'), 8000),
   staleTime: 1000 * 60 * 2,
+  retry: 1
 });
 
 export const useAllOdptStations = () => useQuery({
   queryKey: ['odpt-all-stations'],
   queryFn: async () => {
-    const opRes = await fetch('/api/v1/operators');
-    if (!opRes.ok) throw new Error('Offline');
-    const ops = await opRes.json();
+    const ops = await fetchJsonWithTimeout(apiUrl('/api/v1/operators'), 8000);
 
     const settled = await Promise.allSettled(
       ops.map(async (op) => {
-        const res = await fetch(`/api/v1/map/stations?operator=${encodeURIComponent(op.code)}`);
-        if (!res.ok) return [];
-        const geo = await res.json();
+        const geo = await fetchJsonWithTimeout(
+          apiUrl(`/api/v1/map/stations?operator=${encodeURIComponent(op.code)}`),
+          10000
+        );
         return geo.features || [];
       })
     );
@@ -415,6 +413,7 @@ export const useAllOdptStations = () => useQuery({
       };
     }),
   staleTime: 1000 * 60 * 60,
+  retry: 1
 });
 
 export const useOverpassStation = (stationKey) => {
