@@ -36,17 +36,19 @@ luggage, older travellers, and anyone who wants to avoid crowds.
 
 ## Try it: deep-linked views
 
-With the dev server running (`http://localhost:5173`), click any link below to
-open a specific station, floor, loadout, and language state directly (or open
-the in-app **Demos / デモ** button for auto-routed walkthroughs):
+Open the live app at [ptod-challenge26.onrender.com](https://ptod-challenge26.onrender.com),
+or click any link below to open a specific station, floor, loadout, and language
+state directly (or open the in-app **Demos / デモ** button for auto-routed walkthroughs):
 
 | Scenario | Deep Link | What It Demonstrates |
 | --- | --- | --- |
-| **Tokyo B2F — Stroller Mode** | [`?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en`](http://localhost:5173/?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en) | Underground `B2F` with escalators dimmed, wide IC gates highlighted, and 1-tap `1F Exit` lift routing |
-| **Tokyo B1F — Zen Calm View** | [`?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en`](http://localhost:5173/?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en) | High-contrast Zen mode highlighting step-free corridors and quiet rest oases during delays |
-| **Shinjuku B1F — Wheelchair (Step-Free)** | [`?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en`](http://localhost:5173/?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en) | Strictly zero-step mode with escalators blocked and step-free pace ETA |
-| **Shibuya — 3D All-Floors X-Ray** | [`?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en`](http://localhost:5173/?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en) | Stacked 3D view of all floors, vertical elevator shafts, and Big Bag locker focus |
-| **Shinagawa — Japanese UI (`日本語`)** | [`?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja`](http://localhost:5173/?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja) | Dynamic ODPT station with Takanawa/Konan signage and full Japanese UI + live ODPT alerts |
+| **Tokyo B2F — Stroller Mode** | [`?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en`](https://ptod-challenge26.onrender.com/?station=tokyo&op=JR-East&floor=-2&loadout=stroller&lang=en) | Underground `B2F` with escalators dimmed, wide IC gates highlighted, and 1-tap `1F Exit` lift routing |
+| **Tokyo B1F — Zen Calm View** | [`?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en`](https://ptod-challenge26.onrender.com/?station=tokyo&op=JR-East&floor=-1&loadout=all&zen=1&lang=en) | High-contrast Zen mode highlighting step-free corridors and quiet rest oases during delays |
+| **Shinjuku B1F — Wheelchair (Step-Free)** | [`?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en`](https://ptod-challenge26.onrender.com/?station=shinjuku&op=JR-East&floor=-1&loadout=wheelchair&lang=en) | Strictly zero-step mode with escalators blocked and step-free pace ETA |
+| **Shibuya — 3D All-Floors X-Ray** | [`?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en`](https://ptod-challenge26.onrender.com/?station=shibuya&op=JR-East&floor=ALL&loadout=luggage&lang=en) | Stacked 3D view of all floors, vertical elevator shafts, and Big Bag locker focus |
+| **Shinagawa — Japanese UI (`日本語`)** | [`?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja`](https://ptod-challenge26.onrender.com/?station=shinagawa&op=Keikyu&floor=0&loadout=all&lang=ja) | Dynamic ODPT station with Takanawa/Konan signage and full Japanese UI + live ODPT alerts |
+
+> *Note: Hosted on Render's free tier—after 15 minutes of inactivity, the first load may take about one minute to spin back up.*
 
 Supported URL parameters: `station` (`tokyo`, `shinjuku`, `shibuya`, `ikebukuro`,
 `ueno`, `shinagawa`, etc.), `op` (`JR-East`, `Keikyu`, `Keio`, `Odakyu`, `Tokyu`,
